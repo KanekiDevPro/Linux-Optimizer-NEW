@@ -1,28 +1,37 @@
 #!/usr/bin/env bash
 ###############################################################################
-# Linux Optimizer — production VPS tuning for Debian/Ubuntu
+# Linux Optimizer — production VPS tuning for Ubuntu (and Debian-compatible)
 #
-# Target: high-throughput proxy / relay / tunnel / VPN servers with many
-# concurrent TCP connections.
+# Target: high-throughput proxy / relay / tunnel / VPN servers AND general
+# web / app / database Linux servers.
 #
 # Usage:
-#   sudo ./linux-optimizer.sh                        # interactive menu
-#   sudo ./linux-optimizer.sh --all --profile auto -y
-#   sudo ./linux-optimizer.sh --network --profile vpn-high-throughput
-#   sudo ./linux-optimizer.sh --swap --swap-size 4G
+#   sudo ./scripts/ubuntu-optimizer.sh                        # interactive menu
+#   sudo ./scripts/ubuntu-optimizer.sh --all --profile auto -y
+#   sudo ./scripts/ubuntu-optimizer.sh --network --profile general-server
+#   sudo ./scripts/ubuntu-optimizer.sh --network --profile vpn-high-throughput
+#   sudo ./scripts/ubuntu-optimizer.sh --swap --swap-size 4G
+#   sudo ./scripts/ubuntu-optimizer.sh --dry-run --all --profile auto
+#   sudo ./scripts/ubuntu-optimizer.sh --rollback [--remove-swap]
 #
 # Options:
 #   --all                  run the full pipeline (same as menu option 1)
-#   --update               apt update + full-upgrade + cleanup
+#   --update               apt update + full-upgrade + autoremove --purge + clean
 #   --packages             install minimal useful packages
 #   --swap                 create/verify swap file
 #   --network              sysctl network tuning
 #   --ssh                  SSH tuning (safe reload, never restart)
-#   --limits               system limits tuning (finite values)
-#   --profile NAME         balanced | vpn-high-throughput |
+#   --limits               system limits tuning (finite values + systemd drop-ins)
+#   --profile NAME         balanced | general-server | vpn-high-throughput |
 #                          vpn-low-latency | conservative | auto
 #   --swap-size SIZE       e.g. 2G, 4096M (default: 2G)
-#   -y, --yes              assume "yes" where safe (reboot only if required)
+#   --ssh-forwarding VAL   AllowTcpForwarding: yes | no (default: yes)
+#   --dry-run              preview planned changes without modifying the system
+#   --rollback             revert managed optimizer drop-ins and settings
+#   --remove-swap          with --rollback: also remove /swapfile and fstab entry
+#   -y, --yes              assume "yes" where safe (NEVER reboots unless --reboot)
+#   --reboot               allow reboot when /var/run/reboot-required exists
+#   --no-reboot            forbid automatic reboot (default)
 #   -h, --help             show this help
 #
 # DELIBERATE divergences from naive "optimizer" advice (read before changing):
@@ -33,24 +42,24 @@
 #   * net.ipv4.ip_local_port_range is 10000 65535, NOT 1024 65535. Starting
 #     at 1024 collides ephemeral ports with well-known service ports
 #     (3128, 3306, 51820, ...) -> "Address already in use" on bind().
-#     10000-65535 gives ~55k ports; genuinely reserved service ports are
-#     additionally protected via ip_local_reserved_ports below.
 #   * No hardcoded Ciphers list. Distro OpenSSH defaults are maintained by
 #     the security team; a pinned list rots and silently disables future
 #     (incl. post-quantum) algorithms.
 #   * kernel.panic = 10, not 1: a 1-second reboot loop destroys the crash
 #     evidence you need to diagnose the panic.
+#   * general-server and conservative leave ip_forward untouched (safe for
+#     non-VPN hosts and Docker); VPN profiles add accept_ra=2 when SLAAC/RA
+#     supplies the IPv6 default route.
 #
-# Idempotency: re-running produces the same files. Managed sysctl/limits
-# files are overwritten atomically; /etc/sysctl.conf, sshd_config, fstab and
-# systemd configs only get conflicting *managed* keys replaced, everything
-# else is preserved. Backups are rotated (last 5 kept).
+# Idempotency: re-running produces the same files. Managed sysctl/limits/systemd
+# drop-in files are overwritten atomically; legacy /etc/sysctl.conf, sshd_config,
+# and fstab only get conflicting managed keys replaced, everything else is
+# preserved. Backups are rotated (last 5 kept).
 ###############################################################################
 
 set -uo pipefail
 
-readonly SCRIPT_VERSION="2.0.5"
-readonly SCRIPT_NAME="$(basename "$0")"
+readonly SCRIPT_VERSION="2.1.0"
 
 # --- Paths & defaults (overridable via CLI/env) ------------------------------
 SYS_PATH="/etc/sysctl.conf"
@@ -59,7 +68,10 @@ PROF_PATH="/etc/profile"
 SSH_PATH="/etc/ssh/sshd_config"
 SSH_DROPIN_PATH="/etc/ssh/sshd_config.d/00-optimizer.conf"
 SSH_DROPIN_LEGACY="/etc/ssh/sshd_config.d/99-optimizer.conf"
+SYSTEMD_SYSTEM_DROPIN="/etc/systemd/system.conf.d/99-optimizer.conf"
+SYSTEMD_USER_DROPIN="/etc/systemd/user.conf.d/99-optimizer.conf"
 SSH_USE_DROPIN=0
+SSH_SKIP_MAIN_STRIP=0
 SSH_MAIN_SNAP=""
 SSH_DROPIN_SNAP=""
 SSH_DROPIN_LEGACY_SNAP=""
@@ -67,15 +79,31 @@ BACKUP_LAST=""
 SWAP_PATH="/swapfile"
 SWAP_SIZE="${SWAP_SIZE:-2G}"
 LIMITS_CONF="/etc/security/limits.d/99-optimizer.conf"
+OPT_PROFILE="${OPT_PROFILE:-}"
+SSH_FORWARDING="${OPT_SSH_FORWARDING:-yes}"
 APT_UPDATED=0
-ASSUME_YES=0
+ASSUME_YES="${OPT_ASSUME_YES:-0}"
+DRY_RUN="${OPT_DRY_RUN:-0}"
+ALLOW_REBOOT="${OPT_REBOOT:-0}"
+DO_ROLLBACK=0
+REMOVE_SWAP=0
 BACKUP_KEEP=5
 FAILED_STEPS=()
 
-# --- Temp-file tracking -------------------------------------------------------
+# --- Temp-file tracking & signal traps ---------------------------------------
 OPT_TMPFILES=()
 cleanup_tmp() { rm -f "${OPT_TMPFILES[@]:-}" 2>/dev/null || true; release_lock 2>/dev/null || true; }
-trap cleanup_tmp EXIT
+on_signal() {
+    trap '' INT TERM
+    echo >&2
+    red_msg "Interrupted - cleaning up temporary files and exiting."
+    cleanup_tmp
+    exit 130
+}
+if [ "${LINUX_OPTIMIZER_LIB_ONLY:-0}" != "1" ]; then
+    trap on_signal INT TERM
+    trap cleanup_tmp EXIT
+fi
 new_tmp() {
     local f
     f="$(mktemp)" || return 1
@@ -84,18 +112,14 @@ new_tmp() {
 }
 
 # --- Failure tracking ---------------------------------------------------------
-# Pipelines stay resilient (a failed stage does not abort the rest), but the
-# FINAL status is always honest: any recorded failure suppresses "Done".
 reset_failures() { FAILED_STEPS=(); }
 
 record_failure() {
-    # record_failure <step-name>
     FAILED_STEPS+=("${1:-unknown}")
     return 0
 }
 
 run_step() {
-    # run_step <step-name> <command...>: run it, record on failure, never abort.
     local step="$1"; shift
     if "$@"; then
         return 0
@@ -105,7 +129,6 @@ run_step() {
 }
 
 report_failures() {
-    # report_failures: summarize recorded failures; return 1 if any exist.
     if [ "${#FAILED_STEPS[@]}" -eq 0 ]; then
         return 0
     fi
@@ -114,12 +137,14 @@ report_failures() {
 }
 
 print_final_status() {
-    # print_final_status: honest tail banner for pipelines (replaces a blind
-    # "Done" that would also print after failures).
     if [ "${#FAILED_STEPS[@]}" -eq 0 ]; then
         echo
         green_msg '========================='
-        green_msg 'Done.'
+        if [ "$DRY_RUN" = "1" ]; then
+            green_msg 'Dry-run complete (no changes made).'
+        else
+            green_msg 'Done.'
+        fi
         green_msg '========================='
         return 0
     fi
@@ -147,8 +172,6 @@ require_arg_value() {
 }
 
 # --- Concurrency protection ---------------------------------------------------
-# A second simultaneous invocation must fail cleanly instead of interleaving
-# fstab/sshd/sysctl edits and backup rotation with the first run.
 OPT_LOCK_FILE=""
 OPT_LOCK_DIR=""
 acquire_lock() {
@@ -171,7 +194,6 @@ acquire_lock() {
         fi
         return 0
     fi
-    # Fallback for minimal systems without flock(1): mkdir is atomic.
     OPT_LOCK_DIR="${OPT_LOCK_FILE}.d"
     if ! mkdir "$OPT_LOCK_DIR" 2>/dev/null; then
         red_msg "Another instance is already running (lock: $OPT_LOCK_DIR). Exiting."
@@ -181,9 +203,6 @@ acquire_lock() {
 }
 
 release_lock() {
-    # Never release a lock owned by the parent loader: when this process
-    # runs as the loader's child, the parent remains the lock owner for
-    # the whole execution (see inherited_parent_lock below).
     if [ "${LINUX_OPTIMIZER_CHILD_INHERITED_LOCK:-0}" = "1" ]; then
         return 0
     fi
@@ -191,19 +210,6 @@ release_lock() {
     return 0
 }
 
-# inherited_parent_lock: succeed only when this process was launched by the
-# parent loader AND carries proof that the parent still owns the global
-# optimizer lock. The LINUX_OPTIMIZER_LOCK_HELD=1 marker is an internal
-# parent-to-child contract and is NOT trusted on its own: it must be
-# accompanied by matching inherited lock state, otherwise a stray
-# `LINUX_OPTIMIZER_LOCK_HELD=1 bash ubuntu-optimizer.sh` from a normal
-# shell falls through to acquire_lock and keeps standalone safety intact.
-#   * flock mode: FD 9 must be open (the parent keeps its `exec 9>>lock`
-#     descriptor open across `bash child`, so an open FD 9 proves the
-#     parent's flock is still held by an ancestor of this process).
-#   * mkdir mode: the parent-owned lock directory named by the marker must
-#     exist (the parent's mkdir fallback lock, which only the parent may
-#     remove via its own cleanup).
 inherited_parent_lock() {
     [ "${LINUX_OPTIMIZER_LOCK_HELD:-0}" = "1" ] || return 1
     local mode="${LINUX_OPTIMIZER_LOCK_MODE:-flock}"
@@ -212,47 +218,56 @@ inherited_parent_lock() {
         [ -d "$LINUX_OPTIMIZER_PARENT_LOCK_DIR" ] || return 1
         return 0
     fi
-    # flock mode (default): require an open FD 9 inherited from the parent.
-    # `: >&9` succeeds iff FD 9 is open for writing in this process; a
-    # closed FD 9 (normal standalone execution, or a spoofed env var from
-    # a shell without the lock) fails and we fall back to acquire_lock.
     if : >&9 2>/dev/null; then
         return 0
     fi
     return 1
 }
 
-# --- Logging ------------------------------------------------------------------
+# --- Logging (TTY + NO_COLOR aware) -------------------------------------------
+_stdout_color_ok() {
+    [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && command -v tput >/dev/null 2>&1
+}
+
+_stderr_color_ok() {
+    [ -t 2 ] && [ -z "${NO_COLOR:-}" ] && command -v tput >/dev/null 2>&1
+}
+
 green_msg() {
-    tput setaf 2 2>/dev/null || true
-    # shellcheck disable=SC2059
+    if _stdout_color_ok; then tput setaf 2 2>/dev/null || true; fi
     printf '[*] ----- %s\n' "$*"
-    tput sgr0 2>/dev/null || true
+    if _stdout_color_ok; then tput sgr0 2>/dev/null || true; fi
 }
 
 yellow_msg() {
-    tput setaf 3 2>/dev/null || true
-    # shellcheck disable=SC2059
+    if _stdout_color_ok; then tput setaf 3 2>/dev/null || true; fi
     printf '[*] ----- %s\n' "$*"
-    tput sgr0 2>/dev/null || true
+    if _stdout_color_ok; then tput sgr0 2>/dev/null || true; fi
 }
 
 red_msg() {
-    tput setaf 1 2>/dev/null || true
-    # shellcheck disable=SC2059
+    if _stderr_color_ok; then tput setaf 1 >&2 2>/dev/null || true; fi
     printf '[*] ----- %s\n' "$*" >&2
-    tput sgr0 2>/dev/null || true
+    if _stderr_color_ok; then tput sgr0 >&2 2>/dev/null || true; fi
 }
 
 # --- Helpers ------------------------------------------------------------------
-# Per-run unique suffix so two backups of the same file (even within one
-# second, even from concurrent runs) can never share a filename.
+append_line_safe() {
+    # Ensures an existing non-empty file ends with a newline before appending.
+    local file="$1" line="$2" last_char
+    if [ -s "$file" ]; then
+        last_char=$(tail -c 1 "$file" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+        if [ -n "$last_char" ] && [ "$last_char" != "0a" ]; then
+            printf '\n' >> "$file" || return 1
+        fi
+    fi
+    printf '%s\n' "$line" >> "$file"
+}
+
 RUN_STAMP="$(date +%Y%m%d-%H%M%S 2>/dev/null || echo norun)-$$"
 BACKUP_SEQ=0
 backup_file() {
-    # backup_file <path> : timestamped copy, rotate to BACKUP_KEEP newest.
-    # Sets BACKUP_LAST to the exact path created (empty if source missing).
-    local src="$1" dst nanos
+    local src="$1" dst nanos dir base f
     BACKUP_LAST=""
     [ -f "$src" ] || return 0
     nanos=$(date +%N 2>/dev/null || echo "$RANDOM")
@@ -261,15 +276,17 @@ backup_file() {
     dst="${src}.bak.$(date +%F-%H%M%S)-${RUN_STAMP}-${nanos}-${BACKUP_SEQ}-$$"
     cp -p "$src" "$dst" 2>/dev/null || return 1
     BACKUP_LAST="$dst"
-    local pattern="${src}.bak.*"
-    # shellcheck disable=SC2086
-    ls -1t $pattern 2>/dev/null | tail -n +"$((BACKUP_KEEP + 1))" | xargs -r rm -f --
+    dir=$(dirname -- "$src")
+    base=$(basename -- "$src")
+    find "$dir" -maxdepth 1 -type f -name "${base}.bak.*" -printf '%T@ %p\n' 2>/dev/null \
+        | sort -rn | tail -n +$((BACKUP_KEEP + 1)) | cut -d' ' -f2- \
+        | while IFS= read -r f; do
+              [ -n "$f" ] && rm -f -- "$f"
+          done
     green_msg "Backup created: $dst"
 }
 
 is_container() {
-    # LXC / OpenVZ / Docker / Podman / nspawn cannot enable swap from inside
-    # (the host controls it), so swap_maker skips gracefully there.
     if [ -f /.dockerenv ]; then return 0; fi
     if [ -f /run/.containerenv ]; then return 0; fi
     if [ -n "${container:-}" ]; then return 0; fi
@@ -286,8 +303,6 @@ reboot_required() {
     [ -f /var/run/reboot-required ] || [ -f /run/reboot-required ]
 }
 
-# Surface a pending reboot without forcing one (for non-interactive paths that
-# never prompt). Never reboots; only informs.
 notify_reboot_if_required() {
     if reboot_required; then
         yellow_msg "A reboot is required (see /var/run/reboot-required). Reboot when convenient: reboot"
@@ -296,7 +311,6 @@ notify_reboot_if_required() {
     fi
 }
 
-# Root check
 check_if_running_as_root() {
     if [[ "$(id -u)" -ne 0 ]]; then
         echo
@@ -307,27 +321,36 @@ check_if_running_as_root() {
     fi
 }
 
+_os_release_get() {
+    local key="$1"
+    [ -f /etc/os-release ] || return 1
+    awk -F= -v k="$key" '
+        $1 == k {
+            sub(/^[^=]*=/, "", $0)
+            gsub(/^["'"'"']|["'"'"']$/, "", $0)
+            print
+            exit
+        }' /etc/os-release 2>/dev/null
+}
+
 check_supported_os() {
-    local id="unknown"
-    if [ -f /etc/os-release ]; then
-        # shellcheck disable=SC1091
-        . /etc/os-release
-        id="${ID:-unknown}"
-    fi
+    local id="unknown" id_like=""
+    id=$(_os_release_get ID) || id="unknown"
+    id_like=$(_os_release_get ID_LIKE) || id_like=""
     case "$id" in
-        ubuntu|debian) ;;
-        *)
-            red_msg "Unsupported OS: '$id'. This script targets Ubuntu/Debian only."
-            exit 1
-            ;;
+        ubuntu|debian) return 0 ;;
     esac
+    case " $id_like " in
+        *" ubuntu "*|*" debian "*) return 0 ;;
+    esac
+    red_msg "Unsupported OS: '$id' (ID_LIKE='$id_like'). This script targets Ubuntu/Debian (and derivatives)."
+    exit 1
 }
 
 print_help() {
     sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
 }
 
-# Central package list guard
 apt_update_once() {
     if [ "$APT_UPDATED" = "1" ]; then
         yellow_msg "Skipping package list update (already done this run)"
@@ -335,7 +358,7 @@ apt_update_once() {
     fi
     yellow_msg "Running package list update..."
     export DEBIAN_FRONTEND=noninteractive
-    if apt-get update; then
+    if apt-get update 9>&-; then
         APT_UPDATED=1
         return 0
     else
@@ -359,8 +382,16 @@ ask_reboot() {
         fi
         return 1
     fi
-    if [ ! -t 0 ] && [ "$ASSUME_YES" != "1" ]; then
-        yellow_msg "Non-interactive shell: skipping reboot prompt."
+    if [ "$DRY_RUN" = "1" ]; then
+        yellow_msg "[dry-run] Skipping reboot check/prompt."
+        return 0
+    fi
+    if [ ! -t 0 ] && [ "$ALLOW_REBOOT" != "1" ]; then
+        if reboot_required; then
+            yellow_msg "A reboot is required (see /var/run/reboot-required). Skipping automatic reboot (pass --reboot to enable)."
+        else
+            green_msg "No reboot required (no pending kernel/core update)."
+        fi
         return 0
     fi
     if ! reboot_required; then
@@ -368,10 +399,14 @@ ask_reboot() {
         return 0
     fi
     yellow_msg "A reboot is required (see /var/run/reboot-required)."
-    if [ "$ASSUME_YES" = "1" ]; then
-        yellow_msg "--yes given, rebooting..."
+    if [ "$ALLOW_REBOOT" = "1" ]; then
+        yellow_msg "--reboot given, rebooting..."
         reboot
         exit 0
+    fi
+    if [ "$ASSUME_YES" = "1" ]; then
+        yellow_msg "Skipping automatic reboot under --yes (pass --reboot to reboot automatically)."
+        return 0
     fi
     yellow_msg 'Reboot now? (y/n)'
     echo
@@ -395,7 +430,6 @@ ask_reboot() {
 
 # Guarded reboot entry point for pipelines: never reboots when FAILED_STEPS is
 # non-empty (withholds + warns), otherwise behaves exactly like ask_reboot.
-# Returns 0 on the success path, 1 when failures were recorded.
 ask_reboot_guarded() {
     if has_failures; then
         if reboot_required; then
@@ -414,22 +448,25 @@ complete_update() {
     yellow_msg 'Updating the System... (This can take a while.)'
     echo
 
+    if [ "$DRY_RUN" = "1" ]; then
+        yellow_msg "[dry-run] Would run: apt-get update && apt-get -y full-upgrade && apt-get -y autoremove --purge && apt-get -y clean"
+        return 0
+    fi
+
     export DEBIAN_FRONTEND=noninteractive
     export NEEDRESTART_MODE=a
     apt_update_once || yellow_msg "package list update had warnings, continuing..."
-    # NOTE: full-upgrade alone covers upgrade; running both is redundant.
-    if ! apt-get -y full-upgrade; then
+    if ! apt-get -y full-upgrade 9>&-; then
         red_msg "System upgrade FAILED (apt-get full-upgrade returned non-zero) - NOT reporting success."
         echo
         return 1
     fi
-    if ! apt-get -y autoremove --purge; then
+    if ! apt-get -y autoremove --purge 9>&-; then
         red_msg "apt autoremove reported errors (upgrade itself succeeded) - NOT reporting success."
         echo
         return 1
     fi
-    # NOTE: clean covers autoclean; one is enough.
-    if ! apt-get -y clean; then
+    if ! apt-get -y clean 9>&-; then
         red_msg "apt clean reported errors (upgrade itself succeeded) - NOT reporting success."
         echo
         return 1
@@ -446,12 +483,17 @@ disable_terminal_ads() {
     yellow_msg 'Disabling Terminal Ads...'
     echo
 
+    if [ "$DRY_RUN" = "1" ]; then
+        yellow_msg "[dry-run] Would set ENABLED=0 in /etc/default/motd-news and disable Ubuntu Pro apt_news (if available)."
+        return 0
+    fi
+
     if [ -f /etc/default/motd-news ]; then
         backup_file /etc/default/motd-news
         sed -i 's/^ENABLED=.*/ENABLED=0/' /etc/default/motd-news
     fi
     if command -v pro >/dev/null 2>&1; then
-        pro config set apt_news=false || true
+        pro config set apt_news=false 9>&- || true
     fi
 
     echo
@@ -465,17 +507,6 @@ installations() {
     yellow_msg 'Installing Useful Packages...'
     echo
 
-    export DEBIAN_FRONTEND=noninteractive
-    apt_update_once || yellow_msg "package list update had warnings, continuing..."
-
-    # Rationale per group:
-    #  base/net: required by this script or by tunnel/proxy tooling
-    #    (iproute2+ethtool+kmod+procps = detection & diagnostics; socat = relay;
-    #     qrencode = subscription QR codes; cron = jobs)
-    #  ops: editor/monitor/archive basics. No -dev toolchains, no packagekit
-    #    (pulls desktop/dbus stack), no busybox (redundant on systemd distros),
-    #    no net-tools (deprecated; iproute2 replaces it), no ubuntu-keyring
-    #    (breaks pure Debian).
     local packages=(
         apt-transport-https apt-utils bash-completion ca-certificates cron
         curl gnupg iproute2 ethtool kmod procps locales lsb-release
@@ -483,6 +514,14 @@ installations() {
         git python3
         htop nano vim screen dialog unzip zip xxd qrencode socat jq wget
     )
+
+    if [ "$DRY_RUN" = "1" ]; then
+        yellow_msg "[dry-run] Would install any missing packages from: ${packages[*]}"
+        return 0
+    fi
+
+    export DEBIAN_FRONTEND=noninteractive
+    apt_update_once || yellow_msg "package list update had warnings, continuing..."
 
     # Idempotent: install only what is missing, in ONE apt transaction.
     local missing=() pkg
@@ -498,13 +537,11 @@ installations() {
         yellow_msg "All useful packages already installed, nothing to do."
     else
         yellow_msg "Installing missing: ${missing[*]}"
-        if ! apt-get -y --no-install-recommends install "${missing[@]}"; then
-            # Fall back per-package so one bad name cannot sink the batch,
-            # and report honestly instead of claiming success.
+        if ! apt-get -y --no-install-recommends install "${missing[@]}" 9>&-; then
             yellow_msg "Batch install had errors, retrying per-package..."
             for pkg in "${missing[@]}"; do
                 yellow_msg "Installing $pkg ..."
-                if ! apt-get -y --no-install-recommends install "$pkg"; then
+                if ! apt-get -y --no-install-recommends install "$pkg" 9>&-; then
                     yellow_msg "Warning: failed to install $pkg, skipping"
                     failed_pkgs+=("$pkg")
                 fi
@@ -525,10 +562,14 @@ installations() {
 
 # Enable packages at server boot
 enable_packages() {
-    local svc
-    for svc in cron; do
-        if systemctl list-unit-files 2>/dev/null | grep -q "^${svc}.service"; then
-            systemctl enable --now "$svc" 2>/dev/null || systemctl enable "$svc" 2>/dev/null || true
+    local services=(cron) svc
+    if [ "$DRY_RUN" = "1" ]; then
+        yellow_msg "[dry-run] Would enable services: ${services[*]}"
+        return 0
+    fi
+    for svc in "${services[@]}"; do
+        if systemctl list-unit-files 2>/dev/null 9>&- | grep -q "^${svc}.service"; then
+            systemctl enable --now "$svc" 2>/dev/null 9>&- || systemctl enable "$svc" 2>/dev/null 9>&- || true
         fi
     done
     echo
@@ -684,16 +725,27 @@ swap_maker() {
 
     validate_swap_size "$SWAP_SIZE" || return 1
 
+    local swap_dir avail_mb swap_mb _fstab_tmp=""
+    swap_dir=$(dirname "$SWAP_PATH")
+    [ -d "$swap_dir" ] || swap_dir="/"
+    avail_mb=$(df -m --output=avail "$swap_dir" 2>/dev/null | tail -n1 | tr -d ' ')
+    swap_mb=$(swap_size_to_mb "$SWAP_SIZE")
+
+    if [ "$DRY_RUN" = "1" ]; then
+        if grep -qs "^${SWAP_PATH}[[:space:]]" /proc/swaps 2>/dev/null; then
+            yellow_msg "[dry-run] Swap $SWAP_PATH is currently active; would keep or transactionally replace it to match $SWAP_SIZE (available on $swap_dir: ${avail_mb:-unknown}M)."
+        else
+            yellow_msg "[dry-run] Would allocate and enable $SWAP_SIZE swap at $SWAP_PATH (available on $swap_dir: ${avail_mb:-unknown}M) and add fstab entry."
+        fi
+        return 0
+    fi
+
     local SWAP_REPLACE=0
     # Idempotent: already-active swap of the right size -> nothing to do.
-    # NOTE: /proc/swaps "Size" excludes the swap header page, so an exact
-    # KB comparison NEVER matches the requested size (2G file shows as
-    # 2097148K, not 2097152K). Compare the backing FILE size instead,
-    # with 1MB tolerance for rounding.
     if grep -qs "^${SWAP_PATH}[[:space:]]" /proc/swaps; then
         local cur_bytes="" want_bytes="" diff_bytes=""
         cur_bytes=$(stat -c %s "$SWAP_PATH" 2>/dev/null || echo 0)
-        want_bytes=$(( $(swap_size_to_mb "$SWAP_SIZE") * 1024 * 1024 ))
+        want_bytes=$(( swap_mb * 1024 * 1024 ))
         diff_bytes=$(( ${cur_bytes:-0} - ${want_bytes:-0} ))
         if [ "${diff_bytes#-}" -le 1048576 ]; then
             if swap_entry_active "$SWAP_PATH"; then
@@ -701,12 +753,9 @@ swap_maker() {
                 echo
                 return 0
             fi
-            # Correct file, correct size, only the fstab entry is missing:
-            # preserve the live swap file and just repair persistence instead
-            # of swapoff/rm/dd for no reason.
             yellow_msg "Swap $SWAP_PATH is active with the correct size but its fstab entry is missing. Repairing fstab only (keeping the live swap file)."
-            backup_file /etc/fstab
-            echo "$SWAP_PATH   none    swap    sw,nofail    0   0" >> /etc/fstab
+            backup_file /etc/fstab || { red_msg "Failed to back up /etc/fstab."; return 1; }
+            append_line_safe /etc/fstab "$SWAP_PATH   none    swap    sw,nofail    0   0" || { red_msg "Failed to append fstab entry."; return 1; }
             swapon -a 2>/dev/null || true
             if grep -qs "^${SWAP_PATH}[[:space:]]" /proc/swaps && swap_entry_active "$SWAP_PATH"; then
                 green_msg "Swap $SWAP_PATH already active (correct size); fstab entry restored. Nothing else to do."
@@ -723,27 +772,18 @@ swap_maker() {
     fi
 
     if [ "${SWAP_REPLACE:-0}" = "1" ]; then
-        # Failure-safe replacement transaction:
-        #   1. stage + mkswap + verify the replacement at $SWAP_PATH.new
-        #      while the old swap stays live;
-        #   2. snapshot the previous state (old file kept as $SWAP_PATH.prev
-        #      + previous fstab line) BEFORE swapoff;
-        #   3. only then swapoff / install / swapon;
-        #   4. any post-swapoff failure restores the previous file, tries to
-        #      reactivate it, and restores the previous fstab state, so the
-        #      machine is never left with no active swap, no valid
-        #      replacement, and no recoverable fstab entry.
-        # NOTE on path semantics: the active swap is registered under the
-        # $SWAP_PATH pathname, so replacing that path while it is still
-        # active would pull it out from under a live swap area (and a later
-        # swapon of the .new path plus swapoff of $SWAP_PATH would juggle
-        # two identities with fstab pointing at the wrong one). The old
-        # file is therefore renamed to .prev first and the staged file is
-        # moved into the canonical $SWAP_PATH pathname only while the old
-        # swap is off.
+        # Check free space BEFORE staging a new swap file while the old one stays live.
+        if ! [[ "$avail_mb" =~ ^[0-9]+$ ]]; then
+            yellow_msg "Warning: could not determine free space for $swap_dir, skipping replacement space check"
+        elif [ "$avail_mb" -lt $((swap_mb + 100)) ]; then
+            red_msg "Not enough free disk space on $swap_dir to stage replacement swap while old swap stays live. Available: ${avail_mb}M, Required: ${swap_mb}M + 100M overhead"
+            return 1
+        fi
+
         local _new="${SWAP_PATH}.new" _prev="${SWAP_PATH}.prev"
         local _had_active=1 _fstab_prev=""
         rm -f "$_prev" 2>/dev/null
+        OPT_TMPFILES+=("$_new")
         if ! swap_build_file "$_new"; then
             red_msg "Replacement swap preparation failed; keeping the existing working swap at $SWAP_PATH."
             rm -f "$_new"
@@ -754,12 +794,6 @@ swap_maker() {
             rm -f "$_new"
             return 1
         fi
-        # Activation probe of the STAGED file only: filesystems that accept
-        # fallocate but reject swapon ("swapfile has holes") are detected
-        # here, while the old swap is still live. On rejection, rebuild
-        # staged with dd (real blocks), then re-mkswap (inside the build)
-        # and re-verify before proceeding. No two-swap juggling: the probe
-        # is immediately deactivated and the old swap is never touched.
         if [ "${SWAP_BUILT_WITH:-}" = "fallocate" ]; then
             if swapon "$_new" 2>/dev/null; then
                 swapoff "$_new" 2>/dev/null || true
@@ -819,7 +853,7 @@ swap_maker() {
         fi
         if ! swap_entry_active "$SWAP_PATH"; then
             backup_file /etc/fstab
-            if ! echo "$SWAP_PATH   none    swap    sw,nofail    0   0" >> /etc/fstab; then
+            if ! append_line_safe /etc/fstab "$SWAP_PATH   none    swap    sw,nofail    0   0"; then
                 red_msg "Replacement is active but the fstab entry could not be written; restoring the previous swap state."
                 swapoff "$SWAP_PATH" 2>/dev/null || true
                 rm -f "$SWAP_PATH" 2>/dev/null
@@ -849,22 +883,14 @@ swap_maker() {
         return 0
     fi
 
-    # NOTE: the old swap file is removed only AFTER the fstab cleanup below
-    # succeeds - deleting it first would leave fstab pointing at a missing
-    # file when a later staging step fails.
     if swap_entry_active "$SWAP_PATH"; then
         yellow_msg "Removing old fstab entry for $SWAP_PATH"
         backup_file /etc/fstab || { red_msg "Failed to back up /etc/fstab; leaving it untouched."; return 1; }
-        # Delete only ACTIVE (non-comment, non-blank) lines referencing the
-        # path; documentation comments mentioning it are preserved. awk keeps
-        # this readable where a negated-address sed gets fragile.
-        # Atomic replacement: the staged file lives in the same directory
-        # (same filesystem), inherits the original permissions/ownership, and
-        # is moved into place. A crash can never leave /etc/fstab truncated.
         _fstab_tmp=$(mktemp /etc/.fstab.linux-optimizer.XXXXXX) || {
             red_msg "Failed to stage a temporary file for /etc/fstab; leaving it untouched."
             return 1
         }
+        OPT_TMPFILES+=("$_fstab_tmp")
         if ! awk -v p="$SWAP_PATH" '($0 ~ /^[[:space:]]*(#|$)/) {print; next} $1 != p {print}' /etc/fstab > "$_fstab_tmp"; then
             red_msg "Failed to stage the fstab update; original left untouched."
             rm -f "$_fstab_tmp" 2>/dev/null
@@ -886,21 +912,15 @@ swap_maker() {
             return 1
         fi
     elif grep -qF "$SWAP_PATH" /etc/fstab; then
-        # Commented/stale mention only: leave documentation comments alone.
         yellow_msg "fstab mentions $SWAP_PATH only in non-active form; leaving it untouched."
     fi
 
-    # fstab cleanup succeeded - now drop the old swap file itself.
     if [ -f "$SWAP_PATH" ]; then
         yellow_msg "Old swap file found at $SWAP_PATH, removing..."
         rm -f "$SWAP_PATH"
+        # Re-read available space after deleting the old inactive swapfile.
+        avail_mb=$(df -m --output=avail "$swap_dir" 2>/dev/null | tail -n1 | tr -d ' ')
     fi
-
-    local swap_dir avail_mb swap_mb _fstab_tmp=""
-    swap_dir=$(dirname "$SWAP_PATH")
-    [ -d "$swap_dir" ] || swap_dir="/"
-    avail_mb=$(df -m --output=avail "$swap_dir" 2>/dev/null | tail -n1 | tr -d ' ')
-    swap_mb=$(swap_size_to_mb "$SWAP_SIZE")
 
     if ! [[ "$avail_mb" =~ ^[0-9]+$ ]]; then
         yellow_msg "Warning: could not determine free space for $swap_dir, skipping space check"
@@ -912,14 +932,9 @@ swap_maker() {
     if ! swap_build_file "$SWAP_PATH"; then
         return 1
     fi
-    # Capture swapon stderr: the exact message ("has holes" vs "Operation
-    # not permitted") tells a CoW filesystem apart from a host that forbids
-    # swap. Swallowing it (2>/dev/null) leaves the user guessing.
     local swapon_err=""
     if ! swapon_err=$(swapon "$SWAP_PATH" 2>&1); then
         if [ "${SWAP_BUILT_WITH:-}" = "fallocate" ]; then
-            # Classic failure: fallocate hole-punching on an FS that
-            # claims support but rejects swapon. Retry once with dd.
             yellow_msg "swapon rejected fallocate file: ${swapon_err:-unknown error}"
             yellow_msg "Retrying once with dd (real blocks, no holes)..."
             rm -f "$SWAP_PATH"
@@ -941,10 +956,12 @@ swap_maker() {
         fi
     fi
 
-    # Safe fstab entry with nofail to guarantee clean boot
     if ! swap_entry_active "$SWAP_PATH"; then
-        backup_file /etc/fstab
-        echo "$SWAP_PATH   none    swap    sw,nofail    0   0" >> /etc/fstab
+        backup_file /etc/fstab || { red_msg "Failed to back up /etc/fstab."; return 1; }
+        append_line_safe /etc/fstab "$SWAP_PATH   none    swap    sw,nofail    0   0" || {
+            red_msg "Failed to append swap entry to /etc/fstab."
+            return 1
+        }
     fi
 
     if grep -qs "^${SWAP_PATH}[[:space:]]" /proc/swaps; then
@@ -1008,16 +1025,21 @@ sysctl_optimizations() {
     timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date +"%Y-%m-%d %H:%M:%S")
 
     detect_ram_gb() {
-        local mem_kb
+        local mem_kb gb
         mem_kb=$(awk '/MemTotal/ {print $2}' /proc/meminfo 2>/dev/null)
-        if [ -n "$mem_kb" ] && [[ "$mem_kb" =~ ^[0-9]+$ ]]; then
-            echo $(((10#$mem_kb + 1048575) / 1048576))
+        if [ -n "$mem_kb" ] && [[ "$mem_kb" =~ ^[0-9]+$ ]] && [ "$mem_kb" -gt 0 ]; then
+            # Nearest-ish GiB with small 256MB tolerance so 7.1GB stays 7GB, not 8GB.
+            gb=$(((10#$mem_kb + 262144) / 1048576))
+            [ "$gb" -lt 1 ] && gb=1
+            echo "$gb"
             return
         fi
         local mem_mb
         mem_mb=$(free -m 2>/dev/null | awk '/^Mem:/ {print $2}')
-        if [ -n "$mem_mb" ] && [[ "$mem_mb" =~ ^[0-9]+$ ]]; then
-            echo $(((10#$mem_mb + 1023) / 1024))
+        if [ -n "$mem_mb" ] && [[ "$mem_mb" =~ ^[0-9]+$ ]] && [ "$mem_mb" -gt 0 ]; then
+            gb=$(((10#$mem_mb + 256) / 1024))
+            [ "$gb" -lt 1 ] && gb=1
+            echo "$gb"
             return
         fi
         echo "unknown"
@@ -1076,7 +1098,7 @@ sysctl_optimizations() {
             fi
         fi
         if [ "$_speed" = "unknown" ] && [ -f "/sys/class/net/$_iface/speed" ]; then
-            raw=$(cat "/sys/class/net/$_iface/speed" 2>/dev/null | tr -d ' ')
+            raw=$(tr -d ' ' < "/sys/class/net/$_iface/speed" 2>/dev/null || true)
             if [ -n "$raw" ] && [ "$raw" != "-1" ] && ! echo "$raw" | grep -qi "unknown" && [[ "$raw" =~ ^[0-9]+$ ]]; then
                 _speed="$raw"
             fi
@@ -1084,19 +1106,24 @@ sysctl_optimizations() {
         if [ "$_speed" != "unknown" ] && ! [[ "$_speed" =~ ^[0-9]+$ ]]; then
             _speed="unknown"
         fi
-        # NOTE: virtio/KVM/Xen usually report -1/Unknown here, so speed-based
-        # auto-selection is best-effort only; RAM/CPU decide.
         echo "$_speed"
+    }
+
+    ipv6_default_uses_ra() {
+        local _if="$1"
+        [ -n "$_if" ] && [ "$_if" != "unknown" ] || return 1
+        command -v ip >/dev/null 2>&1 || return 1
+        LC_ALL=C ip -6 route show default 2>/dev/null | grep -qE "dev ${_if}([[:space:]]|\$).*proto ra"
     }
 
     if [ -n "$profile_input" ]; then
         case "$profile_input" in
-            balanced|vpn-high-throughput|vpn-low-latency|conservative|auto)
+            balanced|general-server|vpn-high-throughput|vpn-low-latency|conservative|auto)
                 profile="$profile_input"
                 ;;
             *)
                 red_msg "Invalid profile: $profile_input"
-                echo "Valid profiles: balanced, vpn-high-throughput, vpn-low-latency, conservative, auto" >&2
+                echo "Valid profiles: balanced, general-server, vpn-high-throughput, vpn-low-latency, conservative, auto" >&2
                 return 1
                 ;;
         esac
@@ -1104,13 +1131,14 @@ sysctl_optimizations() {
         if [ -t 0 ] && [ "$ASSUME_YES" != "1" ]; then
             echo
             yellow_msg "Select sysctl profile:"
-            echo "  1) balanced              - General-purpose VPN/server (DEFAULT, stable + good perf)"
-            echo "  2) vpn-high-throughput   - High-bandwidth relay/VPN, many connections (needs RAM/CPU)"
-            echo "  3) vpn-low-latency       - Latency/jitter sensitive, smaller buffers"
-            echo "  4) conservative          - Minimal changes, safe improvements only"
-            echo "  5) auto                  - Auto-select throughput vs balanced (RAM/CPU/speed)"
+            echo "  1) balanced              - General-purpose VPN/relay (DEFAULT, forwarding on)"
+            echo "  2) general-server        - Web/app/database server (no ip_forward change)"
+            echo "  3) vpn-high-throughput   - High-bandwidth relay/VPN, many connections"
+            echo "  4) vpn-low-latency       - Latency/jitter sensitive, smaller buffers"
+            echo "  5) conservative          - Minimal changes, safe defaults (no ip_forward change)"
+            echo "  6) auto                  - Auto-select throughput vs balanced (RAM/CPU/speed)"
             echo
-            printf "Enter choice [1-5] (default 1): "
+            printf "Enter choice [1-6] (default 1): "
             local choice=""
             if ! read -r choice; then
                 echo
@@ -1119,11 +1147,12 @@ sysctl_optimizations() {
             else
                 case "$choice" in
                     1|"") profile="balanced" ;;
-                    2) profile="vpn-high-throughput" ;;
-                    3) profile="vpn-low-latency" ;;
-                    4) profile="conservative" ;;
-                    5) profile="auto" ;;
-                    balanced|vpn-high-throughput|vpn-low-latency|conservative|auto) profile="$choice" ;;
+                    2) profile="general-server" ;;
+                    3) profile="vpn-high-throughput" ;;
+                    4) profile="vpn-low-latency" ;;
+                    5) profile="conservative" ;;
+                    6) profile="auto" ;;
+                    balanced|general-server|vpn-high-throughput|vpn-low-latency|conservative|auto) profile="$choice" ;;
                     *)
                         red_msg "Invalid choice, defaulting to balanced"
                         profile="balanced"
@@ -1182,53 +1211,56 @@ sysctl_optimizations() {
     yellow_msg "Optimizing Network via sysctl (profile: $selected_profile)..."
     echo
 
-    if [ -f "$SYS_PATH" ]; then
+    if [ "$DRY_RUN" != "1" ] && [ -f "$SYS_PATH" ]; then
         backup_file "$SYS_PATH"
     fi
 
-    # BBR: read-only detection first, try loading the module once.
+    # BBR: read-only detection first, try loading the module once (skip modprobe in dry-run).
     TCP_CC="bbr"
     if ! grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
-        modprobe tcp_bbr 2>/dev/null || true
+        if [ "$DRY_RUN" != "1" ]; then
+            modprobe tcp_bbr 2>/dev/null 9>&- || true
+        fi
         if ! grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
             yellow_msg "BBR not available (needs kernel >=4.9 / host support), falling back to cubic"
             TCP_CC="cubic"
         fi
     fi
 
-    # QDISC: READ-ONLY detection. BBR's reference qdisc is fq; fq_codel is the
-    # safe fallback. Never mutate a live interface or live sysctl as a "test".
+    # QDISC: read-only detection (avoid modprobe during dry-run).
     QDISC="fq_codel"
     if [ -d /sys/module/sch_fq ] || { command -v modinfo >/dev/null 2>&1 && modinfo sch_fq >/dev/null 2>&1; }; then
-        if modprobe sch_fq 2>/dev/null || [ -d /sys/module/sch_fq ]; then
+        if [ "$DRY_RUN" = "1" ] || modprobe sch_fq 2>/dev/null 9>&- || [ -d /sys/module/sch_fq ]; then
             QDISC="fq"
         fi
     fi
     if [ "$QDISC" = "fq" ] && [ "$selected_profile" = "vpn-low-latency" ]; then
-        # fq without codel trades latency for throughput; latency profile
-        # explicitly prefers fq_codel even when fq exists.
         QDISC="fq_codel"
     fi
 
-    local tcp_mem="" udp_mem="" min_free_kbytes="" file_max=""
+    local tcp_mem="" udp_mem="" min_free_kbytes="" file_max="" max_orphans="262144"
     case "$selected_profile" in
-        balanced)
+        balanced|general-server)
             if [ "$ram_gb_num" -lt 2 ]; then
                 tcp_mem="8192 32768 65536"
                 udp_mem="8192 16384 32768"
                 min_free_kbytes="16384"
+                max_orphans="65536"
             elif [ "$ram_gb_num" -lt 4 ]; then
                 tcp_mem="16384 65536 131072"
                 udp_mem="16384 32768 65536"
                 min_free_kbytes="32768"
+                max_orphans="131072"
             elif [ "$ram_gb_num" -lt 8 ]; then
                 tcp_mem="32768 131072 262144"
                 udp_mem="32768 65536 131072"
                 min_free_kbytes="65536"
+                max_orphans="262144"
             else
                 tcp_mem="65536 262144 524288"
                 udp_mem="65536 131072 262144"
                 min_free_kbytes="65536"
+                max_orphans="262144"
             fi
             ;;
         vpn-high-throughput)
@@ -1236,18 +1268,22 @@ sysctl_optimizations() {
                 tcp_mem="16384 65536 131072"
                 udp_mem="16384 32768 65536"
                 min_free_kbytes="32768"
+                max_orphans="131072"
             elif [ "$ram_gb_num" -lt 4 ]; then
                 tcp_mem="32768 131072 262144"
                 udp_mem="32768 65536 131072"
                 min_free_kbytes="65536"
+                max_orphans="262144"
             elif [ "$ram_gb_num" -lt 8 ]; then
                 tcp_mem="65536 262144 524288"
                 udp_mem="65536 131072 262144"
                 min_free_kbytes="65536"
+                max_orphans="262144"
             else
                 tcp_mem="98304 393216 786432"
                 udp_mem="98304 196608 393216"
                 min_free_kbytes="131072"
+                max_orphans="524288"
             fi
             ;;
         vpn-low-latency)
@@ -1255,18 +1291,22 @@ sysctl_optimizations() {
                 tcp_mem="8192 16384 32768"
                 udp_mem="8192 16384 32768"
                 min_free_kbytes="16384"
+                max_orphans="65536"
             elif [ "$ram_gb_num" -lt 4 ]; then
                 tcp_mem="8192 32768 65536"
                 udp_mem="8192 16384 32768"
                 min_free_kbytes="16384"
+                max_orphans="131072"
             elif [ "$ram_gb_num" -lt 8 ]; then
                 tcp_mem="16384 65536 131072"
                 udp_mem="16384 32768 65536"
                 min_free_kbytes="32768"
+                max_orphans="131072"
             else
                 tcp_mem="32768 131072 262144"
                 udp_mem="32768 65536 131072"
                 min_free_kbytes="65536"
+                max_orphans="131072"
             fi
             ;;
         conservative)
@@ -1276,8 +1316,6 @@ sysctl_optimizations() {
             ;;
     esac
 
-    # file-max must cover DefaultLimitNOFILE (1M) with headroom, but 67M
-    # entries of ~1KB slab each can OOM a small VPS. Scale with intent.
     if [ "$selected_profile" = "conservative" ]; then
         file_max="1048576"
     elif [ "$ram_gb_num" -ge 4 ]; then
@@ -1286,7 +1324,6 @@ sysctl_optimizations() {
         file_max="2097152"
     fi
 
-    # conntrack only exists when nf_conntrack is loaded (absent on some VPS).
     local conntrack_max=""
     if [ -e /proc/sys/net/netfilter/nf_conntrack_max ]; then
         if [ "$selected_profile" = "vpn-high-throughput" ]; then
@@ -1300,6 +1337,42 @@ sysctl_optimizations() {
     if sysctl -n net.core.busy_poll >/dev/null 2>&1; then
         busy_poll_supported=1
     fi
+
+    local fwd_block=""
+    case "$selected_profile" in
+        balanced|vpn-high-throughput|vpn-low-latency)
+            fwd_block="# Packet forwarding for VPN/Tunnels
+net.ipv4.ip_forward = 1
+net.ipv6.conf.all.forwarding = 1"
+            if ipv6_default_uses_ra "$iface"; then
+                fwd_block+=$'\n'"# Keep accepting IPv6 Router Advertisements on $iface when forwarding is on
+net.ipv6.conf.${iface}.accept_ra = 2"
+            fi
+            ;;
+        general-server|conservative)
+            fwd_block="# Packet forwarding intentionally left untouched on $selected_profile
+# (does not force ip_forward=1 on non-VPN hosts, and does not break Docker)."
+            ;;
+    esac
+
+    local rp_filter_block=""
+    case "$selected_profile" in
+        general-server|conservative)
+            rp_filter_block="# Loose reverse-path filtering (safe with multi-homing/containers)
+net.ipv4.conf.default.rp_filter = 2
+net.ipv4.conf.all.rp_filter = 2
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0"
+            ;;
+        *)
+            rp_filter_block="# rp_filter=2 (loose) is REQUIRED here: tunnels, policy routing
+# and asymmetric relay paths legitimately arrive on unexpected interfaces.
+net.ipv4.conf.default.rp_filter = 2
+net.ipv4.conf.all.rp_filter = 2
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0"
+            ;;
+    esac
 
     local header_info
     header_info="# Generated: $timestamp (optimizer v$SCRIPT_VERSION)
@@ -1315,16 +1388,11 @@ sysctl_optimizations() {
 # RAM-aware tcp_mem: ${tcp_mem:-not set (conservative)}
 # Host: $(hostname 2>/dev/null || echo unknown) Kernel: $(uname -r 2>/dev/null || echo unknown)"
 
-    # Shared block: identical across throughput profiles so concurrent-proxy
-    # tuning cannot drift between them.
     local common_net
     common_net="# Ephemeral range: 10000-65535 (~55k ports). Starts ABOVE
-# well-known service ports on purpose (see script header). Extend the
-# reserved list if you listen on other low ports.
+# well-known service ports on purpose (see script header).
 net.ipv4.ip_local_port_range = 10000 65535
 net.ipv4.ip_local_reserved_ports = 22,53,80,443,853,3128,8000,8080,8443,51820,51821
-# NOTE: tcp_tw_reuse deliberately NOT set (outgoing-only since 4.x, no-op
-# for servers, risky behind NAT). TIME_WAIT pressure is capped below.
 net.ipv4.tcp_syncookies = 1
 net.ipv4.tcp_sack = 1
 net.ipv4.tcp_dsack = 1
@@ -1334,39 +1402,32 @@ net.ipv4.tcp_retries2 = 8
 net.ipv4.tcp_ecn = 2
 net.ipv4.tcp_fastopen = 1"
 
-    local common_sec
-    common_sec="# rp_filter=2 (loose) is REQUIRED here: tunnels, policy routing
-# and asymmetric relay paths legitimately arrive on unexpected interfaces.
-net.ipv4.conf.default.rp_filter = 2
-net.ipv4.conf.all.rp_filter = 2
-net.ipv4.conf.all.accept_source_route = 0
-net.ipv4.conf.default.accept_source_route = 0"
-
     local conntrack_line=""
     [ -n "$conntrack_max" ] && conntrack_line="net.netfilter.nf_conntrack_max = $conntrack_max"
 
-    # Stage-then-replace: build in a same-directory temp file and mv into
-    # place atomically (a truncating cat > breaks the header invariant).
     local sysctl_tmp
-    sysctl_tmp=$(mktemp "$(dirname "$SYS_OPTIMIZER_PATH")/.99-optimizer.XXXXXX") || return 1
+    if [ "$DRY_RUN" = "1" ]; then
+        sysctl_tmp=$(mktemp) || return 1
+    else
+        sysctl_tmp=$(mktemp "$(dirname "$SYS_OPTIMIZER_PATH")/.99-optimizer.XXXXXX") || return 1
+    fi
     OPT_TMPFILES+=("$sysctl_tmp")
+
     case "$selected_profile" in
         balanced)
             cat > "$sysctl_tmp" <<EOF
 ################################################################
-# /etc/sysctl.d/99-optimizer.conf - Generated by Linux-Optimize
+# /etc/sysctl.d/99-optimizer.conf - Generated by Linux-Optimizer
 ################################################################
 $header_info
 ################################################################
-# Profile: balanced - General-purpose VPN/server (stable + good perf)
+# Profile: balanced - General-purpose VPN/relay (forwarding on)
 ################################################################
 
 # File system
 fs.file-max = $file_max
 
-# Packet forwarding for VPN/Tunnels/Docker
-net.ipv4.ip_forward = 1
-net.ipv6.conf.all.forwarding = 1
+$fwd_block
 
 # Network core - moderate
 net.core.default_qdisc = $QDISC
@@ -1386,7 +1447,7 @@ net.ipv4.tcp_fin_timeout = 20
 net.ipv4.tcp_keepalive_time = 600
 net.ipv4.tcp_keepalive_probes = 5
 net.ipv4.tcp_keepalive_intvl = 30
-net.ipv4.tcp_max_orphans = 262144
+net.ipv4.tcp_max_orphans = $max_orphans
 net.ipv4.tcp_max_syn_backlog = 8192
 net.ipv4.tcp_max_tw_buckets = 32768
 net.ipv4.tcp_mem = $tcp_mem
@@ -1408,7 +1469,77 @@ vm.overcommit_memory = 0
 vm.overcommit_ratio = 50
 
 # Network security
-$common_sec
+$rp_filter_block
+net.ipv4.neigh.default.gc_thresh1 = 512
+net.ipv4.neigh.default.gc_thresh2 = 2048
+net.ipv4.neigh.default.gc_thresh3 = 4096
+net.ipv4.neigh.default.gc_stale_time = 60
+$conntrack_line
+kernel.panic = 10
+kernel.panic_on_oops = 1
+
+EOF
+            ;;
+        general-server)
+            cat > "$sysctl_tmp" <<EOF
+################################################################
+# /etc/sysctl.d/99-optimizer.conf - Generated by Linux-Optimizer
+################################################################
+$header_info
+################################################################
+# Profile: general-server - Web/app/database host (no forwarding)
+################################################################
+
+# File system
+fs.file-max = $file_max
+
+$fwd_block
+
+# Network core - web/app balanced
+net.core.default_qdisc = $QDISC
+net.core.netdev_max_backlog = 16384
+net.core.optmem_max = 262144
+net.core.somaxconn = 16384
+net.core.rmem_max = 16777216
+net.core.rmem_default = 262144
+net.core.wmem_max = 16777216
+net.core.wmem_default = 262144
+
+# TCP - web/app/DB balanced
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.ipv4.tcp_congestion_control = $TCP_CC
+net.ipv4.tcp_fin_timeout = 20
+net.ipv4.tcp_keepalive_time = 600
+net.ipv4.tcp_keepalive_probes = 5
+net.ipv4.tcp_keepalive_intvl = 30
+net.ipv4.tcp_max_orphans = $max_orphans
+net.ipv4.tcp_max_syn_backlog = 8192
+net.ipv4.tcp_max_tw_buckets = 65536
+net.ipv4.tcp_mem = $tcp_mem
+net.ipv4.tcp_notsent_lowat = 16384
+net.ipv4.tcp_slow_start_after_idle = 1
+net.ipv4.tcp_adv_win_scale = 1
+$common_net
+
+# UDP - balanced
+net.ipv4.udp_mem = $udp_mem
+
+# VM - web/app/DB friendly (moderate swappiness, normal cache pressure)
+vm.min_free_kbytes = $min_free_kbytes
+vm.swappiness = 10
+vm.vfs_cache_pressure = 100
+vm.dirty_background_ratio = 5
+vm.dirty_ratio = 10
+vm.overcommit_memory = 0
+vm.overcommit_ratio = 50
+
+# Network security
+$rp_filter_block
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
 net.ipv4.neigh.default.gc_thresh1 = 512
 net.ipv4.neigh.default.gc_thresh2 = 2048
 net.ipv4.neigh.default.gc_thresh3 = 4096
@@ -1422,7 +1553,7 @@ EOF
         vpn-high-throughput)
             cat > "$sysctl_tmp" <<EOF
 ################################################################
-# /etc/sysctl.d/99-optimizer.conf - Generated by Linux-Optimize
+# /etc/sysctl.d/99-optimizer.conf - Generated by Linux-Optimizer
 ################################################################
 $header_info
 ################################################################
@@ -1432,9 +1563,7 @@ $header_info
 # File system
 fs.file-max = $file_max
 
-# Packet forwarding for VPN/Tunnels/Docker
-net.ipv4.ip_forward = 1
-net.ipv6.conf.all.forwarding = 1
+$fwd_block
 
 # Network core - high throughput
 net.core.default_qdisc = $QDISC
@@ -1455,7 +1584,7 @@ net.ipv4.tcp_fin_timeout = 25
 net.ipv4.tcp_keepalive_time = 600
 net.ipv4.tcp_keepalive_probes = 5
 net.ipv4.tcp_keepalive_intvl = 30
-net.ipv4.tcp_max_orphans = 524288
+net.ipv4.tcp_max_orphans = $max_orphans
 net.ipv4.tcp_max_syn_backlog = 16384
 net.ipv4.tcp_max_tw_buckets = 65536
 net.ipv4.tcp_mem = $tcp_mem
@@ -1477,7 +1606,7 @@ vm.overcommit_memory = 0
 vm.overcommit_ratio = 50
 
 # Network security
-$common_sec
+$rp_filter_block
 net.ipv4.neigh.default.gc_thresh1 = 1024
 net.ipv4.neigh.default.gc_thresh2 = 2048
 net.ipv4.neigh.default.gc_thresh3 = 8192
@@ -1491,7 +1620,7 @@ EOF
         vpn-low-latency)
             cat > "$sysctl_tmp" <<EOF
 ################################################################
-# /etc/sysctl.d/99-optimizer.conf - Generated by Linux-Optimize
+# /etc/sysctl.d/99-optimizer.conf - Generated by Linux-Optimizer
 ################################################################
 $header_info
 ################################################################
@@ -1501,9 +1630,7 @@ $header_info
 # File system
 fs.file-max = $file_max
 
-# Packet forwarding for VPN/Tunnels/Docker
-net.ipv4.ip_forward = 1
-net.ipv6.conf.all.forwarding = 1
+$fwd_block
 
 # Network core - low latency (smaller buffers)
 net.core.default_qdisc = $QDISC
@@ -1523,13 +1650,11 @@ net.ipv4.tcp_fin_timeout = 15
 net.ipv4.tcp_keepalive_time = 300
 net.ipv4.tcp_keepalive_probes = 5
 net.ipv4.tcp_keepalive_intvl = 30
-net.ipv4.tcp_max_orphans = 131072
+net.ipv4.tcp_max_orphans = $max_orphans
 net.ipv4.tcp_max_syn_backlog = 4096
 net.ipv4.tcp_max_tw_buckets = 16384
 net.ipv4.tcp_mem = $tcp_mem
 net.ipv4.tcp_notsent_lowat = 16384
-# NOTE: tcp_sack/tcp_dsack/tcp_window_scaling come from the shared block
-# below; do NOT re-add them here (duplicate keys fail the self-check).
 net.ipv4.tcp_slow_start_after_idle = 1
 net.ipv4.tcp_adv_win_scale = 1
 $common_net
@@ -1547,7 +1672,7 @@ vm.overcommit_memory = 0
 vm.overcommit_ratio = 50
 
 # Network security
-$common_sec
+$rp_filter_block
 net.ipv4.neigh.default.gc_thresh1 = 512
 net.ipv4.neigh.default.gc_thresh2 = 2048
 net.ipv4.neigh.default.gc_thresh3 = 4096
@@ -1571,7 +1696,7 @@ EOF
         conservative)
             cat > "$sysctl_tmp" <<EOF
 ################################################################
-# /etc/sysctl.d/99-optimizer.conf - Generated by Linux-Optimize
+# /etc/sysctl.d/99-optimizer.conf - Generated by Linux-Optimizer
 ################################################################
 $header_info
 ################################################################
@@ -1581,9 +1706,7 @@ $header_info
 # File system - minimal increase
 fs.file-max = $file_max
 
-# Packet forwarding
-net.ipv4.ip_forward = 1
-net.ipv6.conf.all.forwarding = 1
+$fwd_block
 
 # Network core - conservative
 net.core.default_qdisc = $QDISC
@@ -1614,7 +1737,7 @@ vm.overcommit_memory = 0
 vm.overcommit_ratio = 50
 
 # Network security
-$common_sec
+$rp_filter_block
 kernel.panic = 10
 kernel.panic_on_oops = 1
 
@@ -1627,6 +1750,24 @@ EOF
         rm -f "$sysctl_tmp"
         return 1
     fi
+
+    # Self-check: no duplicate keys inside the generated file.
+    local dup_keys
+    dup_keys=$(grep -v "^#" "$sysctl_tmp" | grep -v "^$" | cut -d= -f1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | sort | uniq -d)
+    if [ -n "$dup_keys" ]; then
+        red_msg "Duplicate keys found in generated config:"
+        echo "$dup_keys"
+        rm -f "$sysctl_tmp"
+        return 1
+    fi
+
+    if [ "$DRY_RUN" = "1" ]; then
+        yellow_msg "[dry-run] Would install $SYS_OPTIMIZER_PATH (profile: $selected_profile, BBR: $TCP_CC, qdisc: $QDISC, RAM: ${ram_gb}GB, CPU: ${cpu_cores})."
+        yellow_msg "[dry-run] Duplicate-key self-check: PASS."
+        rm -f "$sysctl_tmp"
+        return 0
+    fi
+
     chmod 644 "$sysctl_tmp"
     if ! mv -f "$sysctl_tmp" "$SYS_OPTIMIZER_PATH"; then
         red_msg "Failed to install $SYS_OPTIMIZER_PATH atomically."
@@ -1634,26 +1775,17 @@ EOF
         return 1
     fi
 
-    # Self-check: no duplicate keys inside the generated file.
-    local dup_keys
-    dup_keys=$(grep -v "^#" "$SYS_OPTIMIZER_PATH" | grep -v "^$" | cut -d= -f1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | sort | uniq -d)
-    if [ -n "$dup_keys" ]; then
-        red_msg "Duplicate keys found in generated config:"
-        echo "$dup_keys"
-        return 1
-    fi
-
     if grep -q "99-optimizer" "$SYS_PATH" 2>/dev/null; then
         sed -i '/99-optimizer/d' "$SYS_PATH"
     fi
 
-    # Remove competing definitions from sysctl.conf so exactly ONE definition
-    # of each managed key exists on the system.
-    local key
-    for key in fs.file-max net.ipv4.ip_forward net.ipv6.conf.all.forwarding net.core.default_qdisc net.core.netdev_max_backlog net.core.netdev_budget net.core.optmem_max net.core.somaxconn net.core.rmem_max net.core.wmem_max net.core.rmem_default net.core.wmem_default net.core.busy_poll net.core.busy_read net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.tcp_congestion_control net.ipv4.tcp_fin_timeout net.ipv4.tcp_keepalive_time net.ipv4.tcp_keepalive_probes net.ipv4.tcp_keepalive_intvl net.ipv4.tcp_max_orphans net.ipv4.tcp_max_syn_backlog net.ipv4.tcp_max_tw_buckets net.ipv4.tcp_mem net.ipv4.tcp_mtu_probing net.ipv4.tcp_notsent_lowat net.ipv4.tcp_retries2 net.ipv4.tcp_sack net.ipv4.tcp_dsack net.ipv4.tcp_slow_start_after_idle net.ipv4.tcp_window_scaling net.ipv4.tcp_adv_win_scale net.ipv4.tcp_ecn net.ipv4.tcp_syncookies net.ipv4.tcp_fastopen net.ipv4.ip_local_port_range net.ipv4.ip_local_reserved_ports net.ipv4.udp_mem vm.min_free_kbytes vm.swappiness vm.vfs_cache_pressure net.ipv4.conf.default.rp_filter net.ipv4.conf.all.rp_filter net.ipv4.conf.all.accept_source_route net.ipv4.conf.default.accept_source_route net.ipv4.neigh.default.gc_thresh1 net.ipv4.neigh.default.gc_thresh2 net.ipv4.neigh.default.gc_thresh3 net.ipv4.neigh.default.gc_stale_time kernel.panic kernel.panic_on_oops vm.dirty_ratio vm.dirty_background_ratio vm.overcommit_memory vm.overcommit_ratio net.netfilter.nf_conntrack_max; do
-        if grep -q "^${key}[[:space:]]*=" "$SYS_PATH" 2>/dev/null; then
-            if grep -q "^${key}[[:space:]]*=" "$SYS_OPTIMIZER_PATH" 2>/dev/null; then
-                sed -i "/^${key//./\\.}[[:space:]]*=/d" "$SYS_PATH"
+    # Remove competing definitions (incl. leading whitespace & legacy keys) from sysctl.conf.
+    local key k_esc
+    for key in fs.file-max net.ipv4.ip_forward net.ipv6.conf.all.forwarding net.core.default_qdisc net.core.netdev_max_backlog net.core.netdev_budget net.core.optmem_max net.core.somaxconn net.core.rmem_max net.core.wmem_max net.core.rmem_default net.core.wmem_default net.core.busy_poll net.core.busy_read net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.tcp_congestion_control net.ipv4.tcp_fin_timeout net.ipv4.tcp_keepalive_time net.ipv4.tcp_keepalive_probes net.ipv4.tcp_keepalive_intvl net.ipv4.tcp_max_orphans net.ipv4.tcp_max_syn_backlog net.ipv4.tcp_max_tw_buckets net.ipv4.tcp_mem net.ipv4.tcp_mtu_probing net.ipv4.tcp_notsent_lowat net.ipv4.tcp_retries2 net.ipv4.tcp_sack net.ipv4.tcp_dsack net.ipv4.tcp_slow_start_after_idle net.ipv4.tcp_window_scaling net.ipv4.tcp_adv_win_scale net.ipv4.tcp_ecn net.ipv4.tcp_ecn_fallback net.ipv4.tcp_syncookies net.ipv4.tcp_fastopen net.ipv4.ip_local_port_range net.ipv4.ip_local_reserved_ports net.ipv4.udp_mem net.unix.max_dgram_qlen vm.min_free_kbytes vm.swappiness vm.vfs_cache_pressure net.ipv4.conf.default.rp_filter net.ipv4.conf.all.rp_filter net.ipv4.conf.all.accept_source_route net.ipv4.conf.default.accept_source_route net.ipv4.conf.all.accept_redirects net.ipv4.conf.default.accept_redirects net.ipv4.conf.all.send_redirects net.ipv4.conf.default.send_redirects net.ipv4.conf.default.arp_announce net.ipv4.conf.lo.arp_announce net.ipv4.conf.all.arp_announce net.ipv4.neigh.default.gc_thresh1 net.ipv4.neigh.default.gc_thresh2 net.ipv4.neigh.default.gc_thresh3 net.ipv4.neigh.default.gc_stale_time kernel.panic kernel.panic_on_oops vm.dirty_ratio vm.dirty_background_ratio vm.overcommit_memory vm.overcommit_ratio net.netfilter.nf_conntrack_max; do
+        k_esc="${key//./\\.}"
+        if grep -qE "^[[:space:]]*${k_esc}[[:space:]]*=" "$SYS_PATH" 2>/dev/null; then
+            if grep -qE "^[[:space:]]*${k_esc}[[:space:]]*=" "$SYS_OPTIMIZER_PATH" 2>/dev/null; then
+                sed -i -E "/^[[:space:]]*${k_esc}[[:space:]]*=/d" "$SYS_PATH"
             fi
         fi
     done
@@ -1663,18 +1795,13 @@ EOF
     echo
     yellow_msg "Applying sysctl settings (profile: $selected_profile)..."
     local apply_log apply_rc=0
-    # mktemp here (NOT via $(new_tmp)): command substitution runs in a
-    # subshell, so the OPT_TMPFILES append would be lost and the log
-    # would never be cleaned up.
     apply_log=$(mktemp) || return 1
     OPT_TMPFILES+=("$apply_log")
-    if sysctl --system 2>&1 | tee "$apply_log"; then
+    if sysctl --system 9>&- 2>&1 | tee "$apply_log"; then
         apply_rc=0
     else
         apply_rc=$?
     fi
-    # PIPESTATUS refinement: with `set -o pipefail` the pipeline status above
-    # is sysctl's own status (tee rarely fails); treat non-zero as fatal.
     if [ "$apply_rc" -ne 0 ]; then
         red_msg "sysctl --system exited with status $apply_rc; checking details..."
         grep -i "error\|invalid\|cannot stat\|unknown key\|permission denied\|read-only" "$apply_log" | head -n 20 || true
@@ -1689,12 +1816,10 @@ EOF
         return 0
     fi
 
-    # Self-heal pass 1: comment out keys the kernel does not HAVE
-    # (missing /proc entries). Read-only/permission errors are NOT healed —
-    # those keys are valid, the container just cannot write them.
+    # Self-heal pass 1: comment out keys missing from /proc/sys (incl. hyphens like fs.file-max).
     local missing_keys
     missing_keys=$(grep -i "cannot stat\|unknown key\|No such file" "$apply_log" 2>/dev/null \
-        | grep -oE "/proc/sys/[A-Za-z0-9_/]+" | sed 's|^/proc/sys/||; s|/|.|g' | sort -u)
+        | grep -oE "/proc/sys/[A-Za-z0-9_./-]+" | sed 's|^/proc/sys/||; s|/|.|g; s|\.$||' | sort -u)
     local healed=0
     if [ -n "$missing_keys" ]; then
         yellow_msg "Healing unsupported keys (commenting out, one pass): $missing_keys"
@@ -1706,14 +1831,10 @@ EOF
         healed=1
     fi
 
-    # Re-apply after healing (or first apply failed without healable keys) and
-    # judge the result ONLY by errors that reference keys THIS script manages
-    # or by a non-zero exit status. Unrelated sysctl.d noise must not fail us;
-    # managed-key failures must not pass us.
     local apply_log2 apply_rc2=0
     apply_log2=$(mktemp) || return 1
     OPT_TMPFILES+=("$apply_log2")
-    if sysctl --system 2>&1 | tee "$apply_log2"; then
+    if sysctl --system 9>&- 2>&1 | tee "$apply_log2"; then
         apply_rc2=0
     else
         apply_rc2=$?
@@ -1726,13 +1847,9 @@ EOF
         echo
         return 1
     fi
-    # Collect managed-key failures from the final apply log.
     local managed_fail=""
     managed_fail=$(managed_sysctl_failures "$apply_log2" "$SYS_OPTIMIZER_PATH")
     if [ -n "$managed_fail" ]; then
-        # Permission/read-only failures inside a container are the one
-        # intentional exception: the file is written for the host/next boot,
-        # but the live kernel cannot be tuned from inside. Report honestly.
         if is_container && only_readonly_failures "$apply_log2"; then
             yellow_msg "Container detected: managed keys cannot be applied from inside (host controls them)."
             echo "$managed_fail" | head -n 20
@@ -1763,25 +1880,23 @@ EOF
     return 0
 }
 
-# managed_sysctl_failures <apply-log> <managed-conf>: print managed keys from
-# the conf that the apply log reports as failed (unknown key / cannot stat /
-# invalid / error referencing the key's /proc path or the key name).
 managed_sysctl_failures() {
-    local log="$1" conf="$2" key path
+    local log="$1" conf="$2" key k_esc path p_esc
     [ -f "$log" ] && [ -f "$conf" ] || return 0
     grep -v "^#" "$conf" 2>/dev/null | grep -v "^$" | cut -d= -f1 \
         | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | sort -u | while IFS= read -r key; do
         [ -n "$key" ] || continue
-        path="/proc/sys/$(printf '%s' "$key" | sed 's|\.|/|g')"
-        if grep -qiF "$path" "$log" 2>/dev/null || grep -qi "unknown key.*${key}\|${key}.*unknown key\|invalid.*${key}\|${key}.*invalid\|error.*${key}\|${key}.*error" "$log" 2>/dev/null; then
+        k_esc="${key//./\\.}"
+        path="/proc/sys/$(printf '%s' "$key" | tr '.' '/')"
+        p_esc="${path//./\\.}"
+        if grep -qiE "${p_esc}([^A-Za-z0-9_-]|\$)" "$log" 2>/dev/null \
+            || grep -qiE "(unknown key|invalid|error).*${k_esc}([^A-Za-z0-9_.-]|\$)|${k_esc}([^A-Za-z0-9_.-]|\$).*(unknown key|invalid|error)" "$log" 2>/dev/null; then
             printf '%s\n' "$key"
         fi
     done
     return 0
 }
 
-# only_readonly_failures <apply-log>: true when every failure line is a
-# permission/read-only failure (no unknown-key/invalid/cannot-stat lines).
 only_readonly_failures() {
     local log="$1"
     [ -f "$log" ] || return 1
@@ -1804,7 +1919,7 @@ sshd_supports_dropin() {
 # images may ship the Include line without the directory).
 sshd_ensure_dropin_dir() {
     [ -d /etc/ssh/sshd_config.d ] && return 0
-    mkdir -p -m 0755 /etc/ssh/sshd_config.d 2>/dev/null || return 1
+    mkdir -p /etc/ssh/sshd_config.d 2>/dev/null && chmod 0755 /etc/ssh/sshd_config.d 2>/dev/null || return 1
     [ -d /etc/ssh/sshd_config.d ] || return 1
     return 0
 }
@@ -1817,10 +1932,16 @@ sshd_match_start() {
 }
 
 # Remove old SSH config (strip keys WE manage from the GLOBAL section only;
-# preserve everything else, including all Match blocks byte-for-byte).
-# In drop-in mode the main file must NOT be touched at all: ssh_prep() sets
-# SSH_SKIP_MAIN_STRIP=1 BEFORE this runs, so this becomes a no-op.
+# preserve everything else, including prose comments and all Match blocks).
 remove_old_ssh_conf() {
+    if [ "$DRY_RUN" = "1" ]; then
+        if [ "${SSH_SKIP_MAIN_STRIP:-0}" = "1" ]; then
+            yellow_msg "[dry-run] SSH drop-in mode: would leave $SSH_PATH untouched."
+        else
+            yellow_msg "[dry-run] SSH legacy mode: would strip managed keys from global section of $SSH_PATH."
+        fi
+        return 0
+    fi
     if [ ! -f "$SSH_PATH" ]; then
         red_msg "SSH config not found, skipping backup"
         return 0
@@ -1849,24 +1970,23 @@ remove_old_ssh_conf() {
     else
         cat "$SSH_PATH" > "$_head"
     fi
-    # Character classes (not \s) for portability, and optional whitespace
-    # after '#' so '#Key', '# Key' and '   # Key' are all handled.
-    # NOTE: UseDNS/Compression normalize first match; the rest are deleted
-    # (legacy Ciphers line migration + managed keys re-added by set_sshd_opt).
-    sed -i -e 's/^[[:space:]]*#\?[[:space:]]*UseDNS.*/UseDNS no/' \
-        -e 's/^[[:space:]]*#\?[[:space:]]*Compression.*/Compression no/' \
-        -e '/^[[:space:]]*#\?[[:space:]]*Ciphers.*/d' \
-        -e '/^[[:space:]]*#\?[[:space:]]*MaxAuthTries/d' \
-        -e '/^[[:space:]]*#\?[[:space:]]*MaxSessions/d' \
-        -e '/^[[:space:]]*#\?[[:space:]]*LoginGraceTime/d' \
-        -e '/^[[:space:]]*#\?[[:space:]]*TCPKeepAlive/d' \
-        -e '/^[[:space:]]*#\?[[:space:]]*ClientAliveInterval/d' \
-        -e '/^[[:space:]]*#\?[[:space:]]*ClientAliveCountMax/d' \
-        -e '/^[[:space:]]*#\?[[:space:]]*AllowAgentForwarding/d' \
-        -e '/^[[:space:]]*#\?[[:space:]]*AllowTcpForwarding/d' \
-        -e '/^[[:space:]]*#\?[[:space:]]*GatewayPorts/d' \
-        -e '/^[[:space:]]*#\?[[:space:]]*PermitTunnel/d' \
-        -e '/^[[:space:]]*#\?[[:space:]]*X11Forwarding/d' "$_head"
+    # Require whitespace after each directive name so prose comments and
+    # similarly prefixed keys are never corrupted.
+    sed -i -E \
+        -e '/^[[:space:]]*Ciphers[[:space:]]+/d' \
+        -e '/^[[:space:]]*UseDNS[[:space:]]+/d' \
+        -e '/^[[:space:]]*Compression[[:space:]]+/d' \
+        -e '/^[[:space:]]*MaxAuthTries[[:space:]]+/d' \
+        -e '/^[[:space:]]*MaxSessions[[:space:]]+/d' \
+        -e '/^[[:space:]]*LoginGraceTime[[:space:]]+/d' \
+        -e '/^[[:space:]]*TCPKeepAlive[[:space:]]+/d' \
+        -e '/^[[:space:]]*ClientAliveInterval[[:space:]]+/d' \
+        -e '/^[[:space:]]*ClientAliveCountMax[[:space:]]+/d' \
+        -e '/^[[:space:]]*AllowAgentForwarding[[:space:]]+/d' \
+        -e '/^[[:space:]]*AllowTcpForwarding[[:space:]]+/d' \
+        -e '/^[[:space:]]*GatewayPorts[[:space:]]+/d' \
+        -e '/^[[:space:]]*PermitTunnel[[:space:]]+/d' \
+        -e '/^[[:space:]]*X11Forwarding[[:space:]]+/d' "$_head"
     local _ssh_tmp
     _ssh_tmp=$(mktemp "$(dirname "$SSH_PATH")/.sshd_config.XXXXXX") || return 1
     OPT_TMPFILES+=("$_ssh_tmp")
@@ -1882,19 +2002,19 @@ remove_old_ssh_conf() {
         rm -f "$_ssh_tmp"
         return 1
     fi
-    # NOTE: the old script appended a hardcoded "Ciphers ..." line; the delete
-    # above removes it (migration to distro defaults). Nothing re-adds it.
 }
 
-# ssh_prep: decide drop-in vs legacy BEFORE any main-file mutation, so
-# remove_old_ssh_conf can skip the main file entirely in drop-in mode.
-# Sets SSH_USE_DROPIN and SSH_SKIP_MAIN_STRIP. Never touches file content.
+# ssh_prep: decide drop-in vs legacy BEFORE any main-file mutation, and reset
+# per-run snapshot state so repeated interactive menu runs take fresh backups.
 ssh_prep() {
     SSH_USE_DROPIN=0
     SSH_SKIP_MAIN_STRIP=0
+    SSH_MAIN_SNAP=""
+    SSH_DROPIN_SNAP=""
+    SSH_DROPIN_LEGACY_SNAP=""
     [ -f "$SSH_PATH" ] || return 0
     if sshd_supports_dropin; then
-        if sshd_ensure_dropin_dir; then
+        if [ "$DRY_RUN" = "1" ] || sshd_ensure_dropin_dir; then
             SSH_USE_DROPIN=1
             SSH_SKIP_MAIN_STRIP=1
         fi
@@ -1908,36 +2028,40 @@ update_sshd_conf() {
     yellow_msg 'Optimizing SSH...'
     echo
 
+    local tcp_fwd="${SSH_FORWARDING:-yes}"
+    case "$tcp_fwd" in
+        yes|no) ;;
+        *) tcp_fwd="yes" ;;
+    esac
+
+    if [ "$DRY_RUN" = "1" ]; then
+        if [ "$SSH_USE_DROPIN" = "1" ]; then
+            yellow_msg "[dry-run] Would write $SSH_DROPIN_PATH (AllowTcpForwarding=$tcp_fwd, GatewayPorts=no, PermitTunnel=no, X11Forwarding=no, AllowAgentForwarding=no, MaxAuthTries=3, ClientAliveInterval=300)."
+        else
+            yellow_msg "[dry-run] Would update global section of $SSH_PATH (AllowTcpForwarding=$tcp_fwd)."
+        fi
+        yellow_msg "[dry-run] Would validate with 'sshd -t' and 'sshd -T', then reload ssh (never restart)."
+        return 0
+    fi
+
     [ -f "$SSH_PATH" ] || { red_msg "SSH config missing, aborting SSH step"; return 1; }
     if ! command -v sshd >/dev/null 2>&1; then
         yellow_msg "sshd binary not found (openssh-server not installed). Skipping SSH step."
         return 0
     fi
 
-    # ONE exact pre-run snapshot of the main config for this execution.
-    # Rollback restores THIS path — never "newest file" heuristics.
-    # NOTE: in legacy mode remove_old_ssh_conf already snapshotted the TRUE
-    # pre-run state into SSH_MAIN_SNAP; never overwrite it here (a second
-    # snapshot would capture the post-strip file and rollback would lose the
-    # original managed-key values).
     SSH_DROPIN_SNAP=""
     SSH_DROPIN_LEGACY_SNAP=""
-    if [ -z "${SSH_MAIN_SNAP:-}" ] && [ -f "$SSH_PATH" ]; then
+    if [ "${SSH_SKIP_MAIN_STRIP:-0}" != "1" ]; then
+        ssh_prep
+    fi
+
+    # Snapshot the main config ONLY in legacy mode (drop-in mode never edits it).
+    if [ "$SSH_USE_DROPIN" != "1" ] && [ -z "${SSH_MAIN_SNAP:-}" ] && [ -f "$SSH_PATH" ]; then
         backup_file "$SSH_PATH" >/dev/null 2>&1 || true
         SSH_MAIN_SNAP="$BACKUP_LAST"
     fi
 
-    # Prefer a managed drop-in when the main config uses Include (Ubuntu
-    # 22.04+/Debian 12 default). OpenSSH applies the FIRST obtained value, so
-    # keys appended to the tail of the main file would silently lose to any
-    # drop-in that sets the same key. Lexically-early 00- name wins over
-    # stock 50/60-cloudimg drop-ins.
-    # NOTE: ssh_prep() already ran (via the ssh-clean step) and set
-    # SSH_USE_DROPIN/SSH_SKIP_MAIN_STRIP. Re-derive defensively in case this
-    # function is invoked without the prep step.
-    if [ "${SSH_SKIP_MAIN_STRIP:-0}" != "1" ]; then
-        ssh_prep
-    fi
     if [ "$SSH_USE_DROPIN" = "1" ]; then
         yellow_msg "sshd uses Include; managing $SSH_DROPIN_PATH instead of touching $SSH_PATH."
         if [ -f "$SSH_DROPIN_LEGACY" ] && [ "$SSH_DROPIN_LEGACY" != "$SSH_DROPIN_PATH" ]; then
@@ -1956,17 +2080,7 @@ update_sshd_conf() {
         fi
     fi
 
-    # Rationale:
-    #  Compression no            - saves CPU/jitter; oracle-attack history
-    #  AllowAgentForwarding no   - a compromised server must not pivot via
-    #                              YOUR agent socket (forwarding = lateral risk)
-    #  AllowTcpForwarding yes    - REQUIRED for -L/-R/-D tunneling workflows
-    #  GatewayPorts no           - remote forwards bind loopback only
-    #  PermitTunnel no           - L3 ssh -w tunnels off (you use VPN apps);
-    #                              set to yes only if you use 'ssh -w'
-    #  MaxAuthTries/MaxSessions/LoginGraceTime - brute-force/DoS surface
     if [ "$SSH_USE_DROPIN" = "1" ]; then
-        # Deterministic full-file write: re-running produces the same file.
         local _ssh_tmp _sshd_opt_failed=0
         _ssh_tmp=$(mktemp "$(dirname "$SSH_DROPIN_PATH")/.00-optimizer.XXXXXX") || {
             red_msg "Failed to stage the sshd drop-in."
@@ -1975,7 +2089,7 @@ update_sshd_conf() {
         }
         OPT_TMPFILES+=("$_ssh_tmp")
         {
-            echo "# Managed by Linux-Optimize (v$SCRIPT_VERSION) - do not edit."
+            echo "# Managed by Linux-Optimizer (v$SCRIPT_VERSION) - do not edit."
             echo "# Drop-in overrides $SSH_PATH (first obtained value wins)."
             echo "UseDNS no"
             echo "Compression no"
@@ -1985,7 +2099,7 @@ update_sshd_conf() {
             echo "MaxAuthTries 3"
             echo "MaxSessions 10"
             echo "LoginGraceTime 60"
-            echo "AllowTcpForwarding yes"
+            echo "AllowTcpForwarding $tcp_fwd"
             echo "GatewayPorts no"
             echo "PermitTunnel no"
             echo "X11Forwarding no"
@@ -1999,9 +2113,6 @@ update_sshd_conf() {
             return 1
         fi
     else
-        # Legacy mode: global keys ONLY above the first active Match block.
-        # set_sshd_opt matches/replaces within the global section; new keys
-        # are inserted before the Match line, never appended after it.
         set_sshd_opt() {
             local key="$1" val="$2" _at="" _g="" _t=""
             _at=$(sshd_match_start "$SSH_PATH")
@@ -2009,7 +2120,7 @@ update_sshd_conf() {
                 if grep -qE "^[[:space:]]*${key}[[:space:]]+" "$SSH_PATH"; then
                     sed -i -E "s|^[[:space:]]*${key}[[:space:]]+.*|${key} ${val}|" "$SSH_PATH"
                 else
-                    echo "${key} ${val}" >> "$SSH_PATH"
+                    append_line_safe "$SSH_PATH" "${key} ${val}" || return 1
                 fi
                 return 0
             fi
@@ -2021,10 +2132,10 @@ update_sshd_conf() {
             if grep -qE "^[[:space:]]*${key}[[:space:]]+" "$_g"; then
                 sed -i -E "s|^[[:space:]]*${key}[[:space:]]+.*|${key} ${val}|" "$_g"
             else
-                printf '%s %s\n' "$key" "$val" >> "$_g"
+                append_line_safe "$_g" "${key} ${val}" || return 1
             fi
             local _out
-            _out=$(mktemp "$(dirname "$SSH_PATH")/.sshd_config.XXXXXX") || { rm -f "$_g"; return 1; }
+            _out=$(mktemp "$(dirname "$SSH_PATH")/.sshd_config.XXXXXX") || { rm -f "$_g" "$_t"; return 1; }
             OPT_TMPFILES+=("$_out")
             if ! cat "$_g" "$_t" > "$_out"; then
                 rm -f "$_out"
@@ -2048,7 +2159,7 @@ update_sshd_conf() {
         set_sshd_opt "MaxAuthTries" "3" || _sshd_opt_failed=1
         set_sshd_opt "MaxSessions" "10" || _sshd_opt_failed=1
         set_sshd_opt "LoginGraceTime" "60" || _sshd_opt_failed=1
-        set_sshd_opt "AllowTcpForwarding" "yes" || _sshd_opt_failed=1
+        set_sshd_opt "AllowTcpForwarding" "$tcp_fwd" || _sshd_opt_failed=1
         set_sshd_opt "GatewayPorts" "no" || _sshd_opt_failed=1
         set_sshd_opt "PermitTunnel" "no" || _sshd_opt_failed=1
         set_sshd_opt "X11Forwarding" "no" || _sshd_opt_failed=1
@@ -2061,26 +2172,15 @@ update_sshd_conf() {
     fi
 
     # --- Runtime prerequisites (pristine/minimal cloud images) ---
-    # 1. Privilege-separation directory: absent before the daemon ever
-    #    starts. Without it sshd -t fails for ENVIRONMENT reasons (not a
-    #    config error) and would trigger a bogus rollback. Create it first.
-    mkdir -p -m 0755 /run/sshd 2>/dev/null || true
-    # 2. Host keys: absent when openssh-server was installed but never
-    #    started/configured. sshd -t fails without them.
+    mkdir -p /run/sshd 2>/dev/null && chmod 0755 /run/sshd 2>/dev/null || true
     if ! ls /etc/ssh/ssh_host_* >/dev/null 2>&1; then
         yellow_msg "No SSH host keys found, generating (ssh-keygen -A)..."
         ssh-keygen -A 2>/dev/null || yellow_msg "Host-key generation unavailable, continuing anyway."
     fi
 
-    # Capture output: a bare 2>/dev/null hides WHY the test failed.
     local sshd_out=""
     if sshd_out=$(sshd -t 2>&1); then
-        # Effective-value check: confirm the daemon actually sees our managed
-        # values (catches Include-ordering surprises). A mismatch is a FAILURE:
-        # silently reporting success while another drop-in overrides our
-        # hardening would be dishonest. If sshd -T is unavailable the check is
-        # skipped; sshd -t already passed.
-        local _eff_out="" _eff_ok=1 _eff_key _eff_want _eff_got _eff_rest
+        local _eff_out="" _eff_ok=1 _eff_key _eff_want _eff_got
         if _eff_out=$(sshd -T 2>/dev/null); then
             for _eff_key in usedns compression tcpkeepalive clientaliveinterval clientalivecountmax maxauthtries maxsessions logingracetime allowtcpforwarding gatewayports permittunnel x11forwarding allowagentforwarding; do
                 case "$_eff_key" in
@@ -2092,7 +2192,7 @@ update_sshd_conf() {
                     maxauthtries) _eff_want="3" ;;
                     maxsessions) _eff_want="10" ;;
                     logingracetime) _eff_want="60" ;;
-                    allowtcpforwarding) _eff_want="yes" ;;
+                    allowtcpforwarding) _eff_want="$tcp_fwd" ;;
                     gatewayports) _eff_want="no" ;;
                     permittunnel) _eff_want="no" ;;
                     x11forwarding) _eff_want="no" ;;
@@ -2118,11 +2218,15 @@ update_sshd_conf() {
         else
             yellow_msg "sshd -T unavailable for effective-value check (sshd -t passed; continuing)."
         fi
-        # reload keeps existing sessions alive; restart would drop yours,
-        # so a failed reload never triggers a restart here. But an
-        # unconfirmed reload is NOT success: record the failure so the
-        # final banner stays honest and reboot gating sees this stage.
-        if systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null; then
+
+        # Handle both classic ssh.service and Ubuntu 24.04 ssh.socket activation.
+        if systemctl is-active --quiet ssh 2>/dev/null 9>&- && systemctl reload ssh 2>/dev/null 9>&-; then
+            green_msg 'SSH is Optimized (reloaded, sessions preserved).'
+        elif systemctl is-active --quiet sshd 2>/dev/null 9>&- && systemctl reload sshd 2>/dev/null 9>&-; then
+            green_msg 'SSH is Optimized (reloaded, sessions preserved).'
+        elif systemctl is-active --quiet ssh.socket 2>/dev/null 9>&-; then
+            green_msg 'SSH is Optimized (ssh.socket is active; new settings apply to incoming connections).'
+        elif systemctl reload ssh 2>/dev/null 9>&- || systemctl reload sshd 2>/dev/null 9>&-; then
             green_msg 'SSH is Optimized (reloaded, sessions preserved).'
         else
             red_msg 'sshd -t passed but reload failed/unsupported; config saved, NOT active yet. NOT restarting automatically to protect your session.'
@@ -2139,9 +2243,7 @@ update_sshd_conf() {
     echo
 }
 
-# ssh_rollback: restore the EXACT pre-run sshd state captured in SSH_MAIN_SNAP
-# / SSH_DROPIN_SNAP. No "newest file" guessing. Verifies with sshd -t but
-# never reloads on failure.
+# ssh_rollback: restore the EXACT pre-run sshd state captured for this run.
 ssh_rollback() {
     if [ "$SSH_USE_DROPIN" = "1" ]; then
         if [ -n "${SSH_DROPIN_SNAP:-}" ] && [ -f "$SSH_DROPIN_SNAP" ]; then
@@ -2151,14 +2253,11 @@ ssh_rollback() {
             rm -f "$SSH_DROPIN_PATH"
             yellow_msg "Removed new drop-in: $SSH_DROPIN_PATH (no pre-existing drop-in this run)."
         fi
-        # A legacy 99- file removed earlier in this run is restored too, so a
-        # failed run leaves the on-disk drop-in set exactly as it found it.
         if [ -n "${SSH_DROPIN_LEGACY_SNAP:-}" ] && [ -f "$SSH_DROPIN_LEGACY_SNAP" ] && [ ! -f "$SSH_DROPIN_LEGACY" ]; then
             cp -p "$SSH_DROPIN_LEGACY_SNAP" "$SSH_DROPIN_LEGACY"
             yellow_msg "Restored legacy drop-in from pre-run snapshot: $SSH_DROPIN_LEGACY"
         fi
-    fi
-    if [ -n "${SSH_MAIN_SNAP:-}" ] && [ -f "$SSH_MAIN_SNAP" ]; then
+    elif [ -n "${SSH_MAIN_SNAP:-}" ] && [ -f "$SSH_MAIN_SNAP" ]; then
         cp -p "$SSH_MAIN_SNAP" "$SSH_PATH"
         yellow_msg "Restored $SSH_PATH from pre-run snapshot."
     else
@@ -2178,6 +2277,27 @@ limits_optimizations() {
     echo
     yellow_msg 'Optimizing System Limits...'
     echo
+
+    local mem_kb ram_mb memlock_kb memlock_bytes
+    mem_kb=$(awk '/MemTotal/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+    [[ "$mem_kb" =~ ^[0-9]+$ ]] || mem_kb=0
+    ram_mb=$((mem_kb / 1024))
+    if [ "$ram_mb" -lt 2048 ]; then
+        memlock_kb=262144       # 256 MiB
+    elif [ "$ram_mb" -lt 4096 ]; then
+        memlock_kb=524288       # 512 MiB
+    else
+        memlock_kb=1048576      # 1 GiB
+    fi
+    memlock_bytes=$((memlock_kb * 1024))
+
+    if [ "$DRY_RUN" = "1" ]; then
+        yellow_msg "[dry-run] Would remove legacy optimizer ulimit lines from $PROF_PATH (if present)."
+        yellow_msg "[dry-run] Would write $LIMITS_CONF (nofile=1048576, nproc=65536, memlock=${memlock_kb}K, core=0, stack=32768/65536)."
+        yellow_msg "[dry-run] Would write $SYSTEMD_SYSTEM_DROPIN and $SYSTEMD_USER_DROPIN (DefaultLimitNOFILE=1024:1048576, DefaultLimitNPROC=65536, DefaultLimitMEMLOCK=$memlock_bytes)."
+        yellow_msg "[dry-run] Would ensure active 'pam_limits.so' line in /etc/pam.d/common-session{,-noninteractive}."
+        return 0
+    fi
 
     # One-time migration: remove ulimit lines the OLD script version may have
     # left in /etc/profile. We do not add new ones (limits.d is the source).
@@ -2217,24 +2337,24 @@ limits_optimizations() {
             return 1
         }
         OPT_TMPFILES+=("$tmp_prof")
-        while IFS= read -r line || [ -n "$line" ]; do
-            trimmed=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-            skip=false
-            for entry in "${optimizer_ulimits[@]}"; do
-                if [ "$trimmed" = "$entry" ]; then
-                    skip=true
-                    break
+        {
+            while IFS= read -r line || [ -n "$line" ]; do
+                trimmed="${line#"${line%%[![:space:]]*}"}"
+                trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+                skip=false
+                for entry in "${optimizer_ulimits[@]}"; do
+                    if [ "$trimmed" = "$entry" ]; then
+                        skip=true
+                        break
+                    fi
+                done
+                if [ "$skip" = false ]; then
+                    printf '%s\n' "$line"
+                else
+                    yellow_msg "Removed optimizer entry: $trimmed" >&2
                 fi
-            done
-            if [ "$skip" = false ]; then
-                printf '%s\n' "$line" >> "$tmp_prof"
-            else
-                yellow_msg "Removed optimizer entry: $trimmed"
-            fi
-        done < "$PROF_PATH"
-        # Atomic replacement: the staged file lives in the same directory
-        # (same filesystem), inherits the original permissions/ownership, and
-        # is moved into place. A crash can never leave $PROF_PATH truncated.
+            done < "$PROF_PATH"
+        } > "$tmp_prof"
         chmod --reference="$PROF_PATH" "$tmp_prof" 2>/dev/null || chmod 644 "$tmp_prof"
         chown --reference="$PROF_PATH" "$tmp_prof" 2>/dev/null || true
         if mv -f "$tmp_prof" "$PROF_PATH"; then
@@ -2253,13 +2373,14 @@ limits_optimizations() {
     fi
 
     local _limits_tmp=""
+    mkdir -p "$(dirname "$LIMITS_CONF")" 2>/dev/null || true
     _limits_tmp=$(mktemp "$(dirname "$LIMITS_CONF")/.99-optimizer.XXXXXX") || {
         red_msg "Failed to stage a temporary file for $LIMITS_CONF; leaving it untouched."
         return 1
     }
     OPT_TMPFILES+=("$_limits_tmp")
-    cat > "$_limits_tmp" <<'EOF'
-# /etc/security/limits.d/99-optimizer.conf - managed by Linux-Optimize.
+    if ! cat > "$_limits_tmp" <<EOF
+# /etc/security/limits.d/99-optimizer.conf - managed by Linux-Optimizer (v$SCRIPT_VERSION).
 # Finite values on purpose: 'unlimited' nproc/memlock/core = fork-bomb /
 # RAM-lock / disk-fill DoS by any single user. Re-running the script
 # reproduces this exact file.
@@ -2269,22 +2390,18 @@ root            soft    nofile          1048576
 root            hard    nofile          1048576
 *               soft    nproc           65536
 *               hard    nproc           65536
-*               soft    memlock         1048576
-*               hard    memlock         1048576
+*               soft    memlock         $memlock_kb
+*               hard    memlock         $memlock_kb
 *               soft    core            0
 *               hard    core            0
 *               soft    stack           32768
 *               hard    stack           65536
 EOF
-    if [ "$?" -ne 0 ]; then
+    then
         red_msg "Failed to write managed limits file $LIMITS_CONF."
         rm -f "$_limits_tmp" 2>/dev/null
         return 1
     fi
-    # Atomic replacement: the staged file lives in the same directory
-    # (same filesystem) and is moved into place, so a crash can never
-    # leave $LIMITS_CONF partially written. Content is deterministic
-    # (identical on rerun), preserving idempotency.
     if ! chmod 644 "$_limits_tmp"; then
         red_msg "Failed to set permissions on managed limits file $LIMITS_CONF."
         rm -f "$_limits_tmp" 2>/dev/null
@@ -2302,60 +2419,56 @@ EOF
       done
       OPT_TMPFILES=("${_kept[@]}"); }
 
-    local conf _sysd_tmp=""
-    local limits_systemd_failed=0
+    # Systemd limits via drop-in files (never mutate stock system.conf/user.conf).
+    # One-time cleanup removes exact legacy keys written by pre-2.1.0 versions.
+    local conf dropin _sysd_tmp="" limits_systemd_failed=0
     for conf in /etc/systemd/system.conf /etc/systemd/user.conf; do
-        if [ -f "$conf" ]; then
-            if ! grep -q "^DefaultLimitNOFILE=1048576" "$conf" \
-                || grep -q "^DefaultLimitNPROC=infinity" "$conf" \
-                || grep -q "^DefaultLimitMEMLOCK=infinity" "$conf"; then
-                backup_file "$conf" || { red_msg "Failed to back up $conf; leaving it untouched."; limits_systemd_failed=1; continue; }
-                # Stage-then-replace: sed-delete + append runs against a
-                # same-directory temp file, which is validated (complete,
-                # non-empty, carries all three managed keys exactly once)
-                # before the atomic mv. A crash can never leave $conf
-                # half-rewritten. Values unchanged.
-                _sysd_tmp=$(mktemp "$(dirname "$conf")/.systemd.linux-optimizer.XXXXXX") || {
-                    red_msg "Failed to stage a temporary file for $conf; leaving it untouched."
-                    limits_systemd_failed=1
-                    continue
-                }
-                if ! sed -e '/^DefaultLimitNOFILE/d; /^DefaultLimitNPROC/d; /^DefaultLimitMEMLOCK/d' "$conf" > "$_sysd_tmp"; then
-                    red_msg "Failed to stage managed limits update for $conf."
-                    rm -f "$_sysd_tmp" 2>/dev/null
-                    limits_systemd_failed=1
-                    continue
-                fi
-                if ! {
-                    echo "DefaultLimitNOFILE=1048576"
-                    echo "DefaultLimitNPROC=65536"
-                    echo "DefaultLimitMEMLOCK=1073741824"
-                } >> "$_sysd_tmp"; then
-                    red_msg "Failed to write managed limits to $conf."
-                    rm -f "$_sysd_tmp" 2>/dev/null
-                    limits_systemd_failed=1
-                    continue
-                fi
-                if [ ! -s "$_sysd_tmp" ] \
-                    || [ "$(grep -c "^DefaultLimitNOFILE=1048576" "$_sysd_tmp")" != "1" ] \
-                    || [ "$(grep -c "^DefaultLimitNPROC=65536" "$_sysd_tmp")" != "1" ] \
-                    || [ "$(grep -c "^DefaultLimitMEMLOCK=1073741824" "$_sysd_tmp")" != "1" ]; then
-                    red_msg "Staged systemd update for $conf failed validation; original left untouched."
-                    rm -f "$_sysd_tmp" 2>/dev/null
-                    limits_systemd_failed=1
-                    continue
-                fi
+        if [ -f "$conf" ] && grep -Eq '^(DefaultLimitNOFILE=1048576|DefaultLimitNPROC=65536|DefaultLimitMEMLOCK=1073741824)$' "$conf"; then
+            backup_file "$conf" || { red_msg "Failed to back up $conf; leaving it untouched."; limits_systemd_failed=1; continue; }
+            _sysd_tmp=$(mktemp "$(dirname "$conf")/.systemd.linux-optimizer.XXXXXX") || {
+                limits_systemd_failed=1
+                continue
+            }
+            if sed -E '/^(DefaultLimitNOFILE=1048576|DefaultLimitNPROC=65536|DefaultLimitMEMLOCK=1073741824)$/d' "$conf" > "$_sysd_tmp"; then
                 chmod --reference="$conf" "$_sysd_tmp" 2>/dev/null || chmod 644 "$_sysd_tmp"
                 chown --reference="$conf" "$_sysd_tmp" 2>/dev/null || true
-                if ! mv -f "$_sysd_tmp" "$conf"; then
-                    red_msg "Failed to replace $conf atomically; original left untouched."
-                    rm -f "$_sysd_tmp" 2>/dev/null
-                    limits_systemd_failed=1
-                    continue
-                fi
-                yellow_msg "Updated $conf (finite limits; needs daemon-reexec + reboot for PID 1)"
+                mv -f "$_sysd_tmp" "$conf" || { rm -f "$_sysd_tmp"; limits_systemd_failed=1; }
+            else
+                rm -f "$_sysd_tmp"
+                limits_systemd_failed=1
             fi
         fi
+    done
+
+    for dropin in "$SYSTEMD_SYSTEM_DROPIN" "$SYSTEMD_USER_DROPIN"; do
+        mkdir -p "$(dirname "$dropin")" 2>/dev/null || { limits_systemd_failed=1; continue; }
+        _sysd_tmp=$(mktemp "$(dirname "$dropin")/.99-optimizer.XXXXXX") || {
+            red_msg "Failed to stage $dropin."
+            limits_systemd_failed=1
+            continue
+        }
+        OPT_TMPFILES+=("$_sysd_tmp")
+        # Soft 1024 / Hard 1048576 protects legacy select() apps while allowing
+        # modern services (or unit overrides) to raise RLIMIT_NOFILE up to 1M.
+        if ! cat > "$_sysd_tmp" <<EOF
+# Managed by Linux-Optimizer (v$SCRIPT_VERSION) - do not edit.
+[Manager]
+DefaultLimitNOFILE=1024:1048576
+DefaultLimitNPROC=65536
+DefaultLimitMEMLOCK=$memlock_bytes
+EOF
+        then
+            rm -f "$_sysd_tmp"
+            limits_systemd_failed=1
+            continue
+        fi
+        chmod 644 "$_sysd_tmp" || { rm -f "$_sysd_tmp"; limits_systemd_failed=1; continue; }
+        if ! mv -f "$_sysd_tmp" "$dropin"; then
+            rm -f "$_sysd_tmp"
+            limits_systemd_failed=1
+            continue
+        fi
+        yellow_msg "Wrote $dropin (finite limits; needs daemon-reexec + reboot for PID 1)"
     done
     if [ "$limits_systemd_failed" = "1" ]; then
         red_msg "System Limits optimization FAILED (systemd configuration)."
@@ -2365,9 +2478,9 @@ EOF
     local pam
     local limits_pam_failed=0
     for pam in /etc/pam.d/common-session /etc/pam.d/common-session-noninteractive; do
-        if [ -f "$pam" ] && ! grep -q "pam_limits.so" "$pam"; then
+        if [ -f "$pam" ] && ! grep -Eq '^[[:space:]]*session[[:space:]]+[^#]*pam_limits\.so' "$pam"; then
             backup_file "$pam" || { red_msg "Failed to back up $pam; leaving it untouched."; limits_pam_failed=1; continue; }
-            if ! echo "session required pam_limits.so" >> "$pam"; then
+            if ! append_line_safe "$pam" "session required pam_limits.so"; then
                 red_msg "Failed to enable pam_limits in $pam."
                 limits_pam_failed=1
             fi
@@ -2379,11 +2492,129 @@ EOF
     fi
 
     ulimit -n 1048576 2>/dev/null || ulimit -n 65536 2>/dev/null || true
-    systemctl daemon-reload 2>/dev/null || true
+    systemctl daemon-reload 2>/dev/null 9>&- || true
 
     echo
-    green_msg 'System Limits are Optimized. Config: /etc/security/limits.d/99-optimizer.conf (re-login required)'
+    green_msg "System Limits are Optimized. Config: $LIMITS_CONF + systemd drop-ins (re-login required)"
     echo
+}
+
+# Rollback / uninstall managed optimizer changes
+rollback_optimizer() {
+    echo
+    if [ "$DRY_RUN" = "1" ]; then
+        yellow_msg "[dry-run] Would revert managed Ubuntu optimizer changes:"
+    else
+        yellow_msg "Reverting managed Ubuntu optimizer changes..."
+    fi
+
+    local failed=0 f latest_bak
+
+    # 1) Sysctl drop-in
+    if [ -f "$SYS_OPTIMIZER_PATH" ]; then
+        if [ "$DRY_RUN" = "1" ]; then
+            yellow_msg "[dry-run] Would remove $SYS_OPTIMIZER_PATH and run sysctl --system"
+        else
+            rm -f "$SYS_OPTIMIZER_PATH"
+            green_msg "Removed $SYS_OPTIMIZER_PATH"
+            sysctl --system >/dev/null 2>&1 9>&- || yellow_msg "sysctl --system returned warnings after removal."
+        fi
+    fi
+    latest_bak=$(find "$(dirname "$SYS_PATH")" -maxdepth 1 -type f -name "$(basename "$SYS_PATH").bak.*" -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n 1 | cut -d' ' -f2-)
+    if [ -n "$latest_bak" ]; then
+        yellow_msg "Note: sysctl backup preserved at $latest_bak (not auto-overwritten)."
+    fi
+
+    # 2) SSH drop-in (or legacy restore)
+    local ssh_changed=0
+    for f in "$SSH_DROPIN_PATH" "$SSH_DROPIN_LEGACY"; do
+        if [ -f "$f" ] && grep -q "Managed by Linux-Optimize" "$f" 2>/dev/null; then
+            if [ "$DRY_RUN" = "1" ]; then
+                yellow_msg "[dry-run] Would remove $f"
+            else
+                rm -f "$f"
+                green_msg "Removed $f"
+                ssh_changed=1
+            fi
+        fi
+    done
+    if [ "$ssh_changed" = "0" ] && [ "$DRY_RUN" != "1" ]; then
+        latest_bak=$(find "$(dirname "$SSH_PATH")" -maxdepth 1 -type f -name "$(basename "$SSH_PATH").bak.*" -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n 1 | cut -d' ' -f2-)
+        if [ -n "$latest_bak" ] && [ -f "$latest_bak" ] && ! sshd_supports_dropin; then
+            cp -p "$latest_bak" "$SSH_PATH"
+            green_msg "Restored $SSH_PATH from $latest_bak (legacy mode)."
+            ssh_changed=1
+        fi
+    fi
+    if [ "$ssh_changed" = "1" ] && command -v sshd >/dev/null 2>&1; then
+        if sshd -t >/dev/null 2>&1; then
+            if systemctl is-active --quiet ssh 2>/dev/null 9>&-; then
+                systemctl reload ssh 2>/dev/null 9>&- || { red_msg "Failed to reload ssh after rollback."; failed=1; }
+            elif systemctl is-active --quiet sshd 2>/dev/null 9>&-; then
+                systemctl reload sshd 2>/dev/null 9>&- || { red_msg "Failed to reload sshd after rollback."; failed=1; }
+            fi
+        else
+            red_msg "WARNING: sshd -t failed after SSH rollback; NOT reloading."
+            failed=1
+        fi
+    fi
+
+    # 3) Limits & systemd drop-ins
+    for f in "$LIMITS_CONF" "$SYSTEMD_SYSTEM_DROPIN" "$SYSTEMD_USER_DROPIN"; do
+        if [ -f "$f" ]; then
+            if [ "$DRY_RUN" = "1" ]; then
+                yellow_msg "[dry-run] Would remove $f"
+            else
+                rm -f "$f"
+                green_msg "Removed $f"
+            fi
+        fi
+    done
+    if [ "$DRY_RUN" != "1" ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 9>&- || true
+    fi
+
+    # 4) Swap removal (explicit opt-in only)
+    local do_rm_swap="$REMOVE_SWAP"
+    if [ "$do_rm_swap" != "1" ] && [ "$DRY_RUN" != "1" ] && [ "$ASSUME_YES" != "1" ] && [ -t 0 ]; then
+        if [ -f "$SWAP_PATH" ] || swap_entry_active "$SWAP_PATH"; then
+            local ans=""
+            if read -rp "Also remove $SWAP_PATH and its /etc/fstab entry? [y/N]: " ans; then
+                case "$ans" in y|Y|yes|YES) do_rm_swap=1 ;; esac
+            fi
+        fi
+    fi
+    if [ "$do_rm_swap" = "1" ]; then
+        if [ "$DRY_RUN" = "1" ]; then
+            yellow_msg "[dry-run] Would deactivate/remove $SWAP_PATH and its active /etc/fstab entry."
+        else
+            if grep -qs "^${SWAP_PATH}[[:space:]]" /proc/swaps 2>/dev/null; then
+                swapoff "$SWAP_PATH" 2>/dev/null || { red_msg "Failed to swapoff $SWAP_PATH"; failed=1; }
+            fi
+            if swap_entry_active "$SWAP_PATH"; then
+                backup_file /etc/fstab || true
+                local _rtmp=""
+                if _rtmp=$(mktemp /etc/.fstab.linux-optimizer.XXXXXX); then
+                    OPT_TMPFILES+=("$_rtmp")
+                    if awk -v p="$SWAP_PATH" '($0 ~ /^[[:space:]]*(#|$)/) {print; next} $1 != p {print}' /etc/fstab > "$_rtmp"; then
+                        chmod --reference=/etc/fstab "$_rtmp" 2>/dev/null || chmod 644 "$_rtmp"
+                        chown --reference=/etc/fstab "$_rtmp" 2>/dev/null || true
+                        mv -f "$_rtmp" /etc/fstab || failed=1
+                    else
+                        rm -f "$_rtmp"
+                        failed=1
+                    fi
+                fi
+            fi
+            rm -f "$SWAP_PATH" 2>/dev/null || true
+            green_msg "Removed $SWAP_PATH (if present) and its active fstab entry."
+        fi
+    elif [ -f "$SWAP_PATH" ] || swap_entry_active "$SWAP_PATH"; then
+        yellow_msg "Note: $SWAP_PATH was kept (pass --remove-swap with --rollback to remove it)."
+    fi
+
+    [ "$failed" -eq 0 ] && return 0
+    return 1
 }
 
 # Show Menu
@@ -2404,6 +2635,7 @@ show_menu() {
     green_msg '8  - Optimize the Network settings.'
     green_msg '9  - Optimize the SSH settings.'
     green_msg '10 - Optimize the System Limits.'
+    green_msg '11 - Rollback managed optimizer changes.'
     echo
     red_msg 'q - Exit.'
     echo
@@ -2472,7 +2704,6 @@ main() {
         5)
             # FIX (was: complete_update + installations): the label says
             # "Install Useful Packages" so it installs packages ONLY.
-            # A full OS upgrade behind option 5 was surprising and risky.
             reset_failures
             run_step "packages" installations
             run_step "enable-packages" enable_packages
@@ -2513,6 +2744,11 @@ main() {
             print_final_status
             ask_reboot_guarded
             ;;
+        11)
+            reset_failures
+            run_step "rollback" rollback_optimizer
+            print_final_status
+            ;;
         q|Q)
             exit 0
             ;;
@@ -2524,7 +2760,6 @@ main() {
 }
 
 # --- CLI ----------------------------------------------------------------------
-OPT_PROFILE=""
 DO_ALL=0
 DO_UPDATE=0 DO_PACKAGES=0 DO_SWAP=0 DO_NETWORK=0 DO_SSH=0 DO_LIMITS=0
 
@@ -2533,6 +2768,11 @@ parse_args() {
         case "$1" in
             -h|--help) print_help; exit 0 ;;
             -y|--yes) ASSUME_YES=1; shift ;;
+            --reboot) ALLOW_REBOOT=1; shift ;;
+            --no-reboot) ALLOW_REBOOT=0; shift ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            --rollback) DO_ROLLBACK=1; shift ;;
+            --remove-swap) REMOVE_SWAP=1; shift ;;
             --all) DO_ALL=1; shift ;;
             --update) DO_UPDATE=1; shift ;;
             --packages) DO_PACKAGES=1; shift ;;
@@ -2541,26 +2781,23 @@ parse_args() {
             --ssh) DO_SSH=1; shift ;;
             --limits) DO_LIMITS=1; shift ;;
             --profile)
-                # Guard BEFORE shifting: a missing value must error out, never
-                # leave $# unchanged (infinite loop) or eat the next option.
                 if [ $# -lt 2 ] || ! require_arg_value "--profile" "${2:-}"; then
-                    red_msg "Usage: --profile NAME (balanced | vpn-high-throughput | vpn-low-latency | conservative | auto)"
+                    red_msg "Usage: --profile NAME (balanced | general-server | vpn-high-throughput | vpn-low-latency | conservative | auto)"
                     exit 1
                 fi
                 OPT_PROFILE="$2"; shift 2
                 case "$OPT_PROFILE" in
-                    balanced|vpn-high-throughput|vpn-low-latency|conservative|auto) ;;
+                    balanced|general-server|vpn-high-throughput|vpn-low-latency|conservative|auto) ;;
                     *) red_msg "Invalid --profile: $OPT_PROFILE"; exit 1 ;;
                 esac
                 ;;
             --profile=*) OPT_PROFILE="${1#--profile=}"; shift
                 case "$OPT_PROFILE" in
-                    balanced|vpn-high-throughput|vpn-low-latency|conservative|auto) ;;
+                    balanced|general-server|vpn-high-throughput|vpn-low-latency|conservative|auto) ;;
                     *) red_msg "Invalid --profile: $OPT_PROFILE"; exit 1 ;;
                 esac
                 ;;
             --swap-size)
-                # Same guard as --profile: missing value exits, never loops.
                 if [ $# -lt 2 ] || ! require_arg_value "--swap-size" "${2:-}"; then
                     red_msg "Usage: --swap-size SIZE (e.g. 2G, 4096M)"
                     exit 1
@@ -2572,7 +2809,25 @@ parse_args() {
                 SWAP_SIZE="${1#--swap-size=}"; shift
                 validate_swap_size "$SWAP_SIZE" || exit 1
                 ;;
-            balanced|vpn-high-throughput|vpn-low-latency|conservative|auto)
+            --ssh-forwarding)
+                if [ $# -lt 2 ] || ! require_arg_value "--ssh-forwarding" "${2:-}"; then
+                    red_msg "Usage: --ssh-forwarding yes|no"
+                    exit 1
+                fi
+                SSH_FORWARDING="$2"; shift 2
+                case "$SSH_FORWARDING" in
+                    yes|no) ;;
+                    *) red_msg "Invalid --ssh-forwarding: $SSH_FORWARDING (use yes or no)"; exit 1 ;;
+                esac
+                ;;
+            --ssh-forwarding=*)
+                SSH_FORWARDING="${1#--ssh-forwarding=}"; shift
+                case "$SSH_FORWARDING" in
+                    yes|no) ;;
+                    *) red_msg "Invalid --ssh-forwarding: $SSH_FORWARDING (use yes or no)"; exit 1 ;;
+                esac
+                ;;
+            balanced|general-server|vpn-high-throughput|vpn-low-latency|conservative|auto)
                 OPT_PROFILE="$1"; shift ;;
             *)
                 red_msg "Unknown argument: $1 (see --help)"; exit 1 ;;
@@ -2580,62 +2835,83 @@ parse_args() {
     done
 }
 
-# Privilege-independent help: --help/-h must work for any user on any OS
-# without the lock or any system modification. Detect the help-only
-# invocation BEFORE root/OS/lock initialization; every other command keeps
-# the normal privileged validation below. The loop mirrors the -h|--help
-# arm of parse_args so the two can never drift (both must stay exact-match
-# on `-h` / `--help` only).
-for _opt_help in "$@"; do
-    case "$_opt_help" in
-        -h|--help) print_help; exit 0 ;;
-    esac
-done
-unset _opt_help
+# Detect help-only and dry-run before root/OS/lock validation, skipping values
+# of options that take an argument (fixes `--profile -h` printing help).
+scan_pre_flags() {
+    local skip_next=0 tok
+    for tok in "$@"; do
+        if [ "$skip_next" = "1" ]; then
+            skip_next=0
+            continue
+        fi
+        case "$tok" in
+            --profile|--swap-size|--ssh-forwarding) skip_next=1 ;;
+            -h|--help) print_help; exit 0 ;;
+            --dry-run) DRY_RUN=1 ;;
+        esac
+    done
+}
 
-check_if_running_as_root
-check_supported_os
-parse_args "$@"
+optimizer_entry() {
+    scan_pre_flags "$@"
+    parse_args "$@"
 
-# Concurrency protection: never let two instances interleave system edits.
-if inherited_parent_lock; then
-    # Parent loader already owns the global optimizer lock and keeps it
-    # held for this whole child execution: skip a second acquisition of
-    # the same lock (which would deadlock against the parent). The
-    # parent stays responsible for releasing it; release_lock above is a
-    # no-op in this mode so our EXIT trap cannot drop the parent's lock.
-    LINUX_OPTIMIZER_CHILD_INHERITED_LOCK=1
-else
-    acquire_lock || exit 1
-fi
-
-if [ "$DO_ALL" = "1" ]; then
-    apply_everything
-    if print_final_status; then
-        ask_reboot
-        exit 0
+    if [ "$DRY_RUN" != "1" ]; then
+        check_if_running_as_root
+        check_supported_os
+        if inherited_parent_lock; then
+            LINUX_OPTIMIZER_CHILD_INHERITED_LOCK=1
+        else
+            acquire_lock || exit 1
+        fi
     else
-        ask_reboot_guarded
-        exit 1
+        yellow_msg "MODE: DRY-RUN (no system files or services will be modified)"
+        if [ "$(id -u)" -ne 0 ]; then
+            yellow_msg "[dry-run] Running without root privileges; hardware/kernel checks may be partial."
+        fi
     fi
-fi
 
-if [ "$DO_UPDATE$DO_PACKAGES$DO_SWAP$DO_NETWORK$DO_SSH$DO_LIMITS" != "000000" ]; then
-    reset_failures
-    [ "$DO_UPDATE" = "1" ] && run_step "update" complete_update
-    if [ "$DO_PACKAGES" = "1" ]; then run_step "packages" installations; run_step "enable-packages" enable_packages; fi
-    [ "$DO_SWAP" = "1" ] && run_step "swap" swap_maker
-    [ "$DO_NETWORK" = "1" ] && run_step "network" sysctl_optimizations "$OPT_PROFILE"
-    if [ "$DO_SSH" = "1" ]; then ssh_prep; run_step "ssh-clean" remove_old_ssh_conf; run_step "ssh" update_sshd_conf; fi
-    [ "$DO_LIMITS" = "1" ] && run_step "limits" limits_optimizations
-    # Selective runs never prompt: surface a pending reboot without forcing one.
-    if print_final_status; then
-        notify_reboot_if_required
-        exit 0
-    else
-        notify_reboot_if_required
-        exit 1
+    if [ "$DO_ROLLBACK" = "1" ]; then
+        reset_failures
+        run_step "rollback" rollback_optimizer
+        if print_final_status; then
+            exit 0
+        else
+            exit 1
+        fi
     fi
-fi
 
-main
+    if [ "$DO_ALL" = "1" ]; then
+        apply_everything
+        if print_final_status; then
+            [ "$DRY_RUN" = "1" ] || ask_reboot
+            exit 0
+        else
+            [ "$DRY_RUN" = "1" ] || ask_reboot_guarded
+            exit 1
+        fi
+    fi
+
+    if [ "$DO_UPDATE$DO_PACKAGES$DO_SWAP$DO_NETWORK$DO_SSH$DO_LIMITS" != "000000" ]; then
+        reset_failures
+        [ "$DO_UPDATE" = "1" ] && run_step "update" complete_update
+        if [ "$DO_PACKAGES" = "1" ]; then run_step "packages" installations; run_step "enable-packages" enable_packages; fi
+        [ "$DO_SWAP" = "1" ] && run_step "swap" swap_maker
+        [ "$DO_NETWORK" = "1" ] && run_step "network" sysctl_optimizations "$OPT_PROFILE"
+        if [ "$DO_SSH" = "1" ]; then ssh_prep; run_step "ssh-clean" remove_old_ssh_conf; run_step "ssh" update_sshd_conf; fi
+        [ "$DO_LIMITS" = "1" ] && run_step "limits" limits_optimizations
+        if print_final_status; then
+            [ "$DRY_RUN" = "1" ] || notify_reboot_if_required
+            exit 0
+        else
+            [ "$DRY_RUN" = "1" ] || notify_reboot_if_required
+            exit 1
+        fi
+    fi
+
+    main
+}
+
+if [ "${LINUX_OPTIMIZER_LIB_ONLY:-0}" != "1" ]; then
+    optimizer_entry "$@"
+fi
