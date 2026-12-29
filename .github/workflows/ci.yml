@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main, 'feat/**', 'fix/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check script permissions and line endings
+        run: |
+          for f in linux-optimizer.sh scripts/ubuntu-optimizer.sh; do
+            test -x "$f" || { echo "::error::$f is not executable (+x)"; exit 1; }
+            if grep -q $'\r' "$f"; then
+              echo "::error::$f contains CRLF line endings"
+              exit 1
+            fi
+          done
+
+      - name: Bash syntax check
+        run: |
+          bash -n linux-optimizer.sh
+          bash -n scripts/ubuntu-optimizer.sh
+
+      - name: Install ShellCheck and Bats
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck bats
+
+      - name: ShellCheck
+        run: |
+          shellcheck -S warning linux-optimizer.sh scripts/ubuntu-optimizer.sh
+
+      - name: Run Bats unit tests
+        run: bats tests/
+
+  docker-smoke:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ubuntu:22.04, ubuntu:24.04]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Smoke test in ${{ matrix.image }}
+        env:
+          TEST_IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -w /src "$TEST_IMAGE" bash -euo pipefail -c '
+            ./linux-optimizer.sh --help >/dev/null
+            ./scripts/ubuntu-optimizer.sh --help >/dev/null
+            ! ./scripts/ubuntu-optimizer.sh --profile -h >/dev/null 2>&1
+            ./linux-optimizer.sh --dry-run --dns=2 --timezone=Asia/Tehran --profile=general-server --swap-size=4G --no-reboot
+            ./scripts/ubuntu-optimizer.sh --dry-run --all --profile=auto --swap-size=2G
+            ./scripts/ubuntu-optimizer.sh --dry-run --rollback --remove-swap
+          '

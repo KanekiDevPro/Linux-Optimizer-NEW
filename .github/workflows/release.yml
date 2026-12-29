@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ShellCheck and Bats
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck bats
+
+      - name: Verify scripts before release
+        run: |
+          bash -n linux-optimizer.sh
+          bash -n scripts/ubuntu-optimizer.sh
+          shellcheck -S warning linux-optimizer.sh scripts/ubuntu-optimizer.sh
+          bats tests/
+
+      - name: Build release artifacts and SHA256SUMS
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p dist
+          cp linux-optimizer.sh dist/linux-optimizer.sh
+          cp scripts/ubuntu-optimizer.sh dist/ubuntu-optimizer.sh
+          sha256sum linux-optimizer.sh scripts/ubuntu-optimizer.sh > dist/SHA256SUMS
+          cat dist/SHA256SUMS
+          UBUNTU_SHA=$(awk '$2=="scripts/ubuntu-optimizer.sh"{print $1}' dist/SHA256SUMS)
+          LAUNCHER_SHA=$(awk '$2=="linux-optimizer.sh"{print $1}' dist/SHA256SUMS)
+          cat > dist/NOTES.md <<EOF
+          ## Linux-Optimizer ${TAG_NAME}
+
+          ### Checksums (\`SHA256SUMS\`)
+          - \`linux-optimizer.sh\`: \`${LAUNCHER_SHA}\`
+          - \`scripts/ubuntu-optimizer.sh\`: \`${UBUNTU_SHA}\`
+
+          ### Verified installation (Ubuntu 20.04+)
+          \`\`\`bash
+          curl -fsSLO https://github.com/${REPO}/releases/download/${TAG_NAME}/linux-optimizer.sh
+          echo "${LAUNCHER_SHA}  linux-optimizer.sh" | sha256sum -c -
+          sudo bash linux-optimizer.sh --dns=2 --profile=auto --optimizer-ref=${TAG_NAME} --pin-checksum --yes
+          \`\`\`
+
+          ### Explicit Stage 2 hash pinning
+          \`\`\`bash
+          OPT_OPTIMIZER_SHA256_UBUNTU="${UBUNTU_SHA}" \\
+            sudo -E bash linux-optimizer.sh --dns=2 --profile=general-server --optimizer-ref=${TAG_NAME} --yes
+          \`\`\`
+          EOF
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/linux-optimizer.sh dist/ubuntu-optimizer.sh dist/SHA256SUMS --clobber
+            gh release edit "$TAG_NAME" --notes-file dist/NOTES.md
+          else
+            gh release create "$TAG_NAME" dist/linux-optimizer.sh dist/ubuntu-optimizer.sh dist/SHA256SUMS \
+              --title "Linux-Optimizer ${TAG_NAME}" \
+              --notes-file dist/NOTES.md
+          fi
